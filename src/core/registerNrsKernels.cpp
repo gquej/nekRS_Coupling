@@ -177,10 +177,11 @@ void registerNrsKernels(occa::properties kernelInfoBC)
     kernelName = "velocityMixedBC" + suffix;
     fileName = oklpath + "/nrs/" + kernelName + ".okl";
     {
-      // [CASEDATA] imposeLS: 1 (default) imposes the 3 vorticity components in the least-squares
-      // sense on the coupling boundary, 0 only the 2 tangential ones. Compile-time switch, so each
-      // value gets its own kernel in the cache.
-      int imposeLS = 1;
+      // [CASEDATA] imposeLS: 0 (default) imposes exactly the 2 tangential vorticity components on
+      // the coupling boundary (with u_n, a square 3x3 solve); 1 imposes all 3 components in the
+      // least-squares sense (kept for reference). Compile-time switch, so each value gets its own
+      // kernel in the cache.
+      int imposeLS = 0;
       platform->par->extract("casedata", "imposels", imposeLS);
       occa::properties mixedBCProps = kernelInfoBC;
       mixedBCProps["defines/p_imposeLS"] = imposeLS ? 1 : 0;
