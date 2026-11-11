@@ -1,0 +1,41 @@
+/*
+   Mixed-BC corner rule 3 ([CASEDATA] cornerRule, applyDirichlet.cpp): writes a per-node field
+   (identical for all element copies of a node) into the Dirichlet buffer at the mixed-BC face
+   nodes, and zero at wall nodes, like the two loops of velocityMixedBCHex3D. Also used with a
+   field of ones to count the mixed-face copies of each node.
+   From BC_stability/studies/corners (corner-study nek 94d078c / 29b0223).
+*/
+
+@kernel void velocityMixedBCWriteHex3D(const dlong Nelements,
+                                       const dlong offset,
+                                       @ restrict const dlong *vmapM,
+                                       @ restrict const int *EToB,
+                                       @ restrict const dfloat *Usol,
+                                       @ restrict dfloat *UH)
+{
+  for (dlong e = 0; e < Nelements; e++; @outer(0)) {
+    for (int f = 0; f < p_Nfaces; f++) {
+      for (int m = 0; m < p_Nfp; ++m; @inner(0)) {
+        const dlong idM = vmapM[e * p_Nfp * p_Nfaces + m + f * p_Nfp];
+        const int bcType = EToB[f + p_Nfaces * e];
+        if (bcType == p_bcTypeV || bcType == p_bcTypeINT) {
+          UH[idM + 0 * offset] = Usol[idM + 0 * offset];
+          UH[idM + 1 * offset] = Usol[idM + 1 * offset];
+          UH[idM + 2 * offset] = Usol[idM + 2 * offset];
+        }
+      }
+      @barrier();
+    }
+    for (int f = 0; f < p_Nfaces; f++) {
+      for (int m = 0; m < p_Nfp; ++m; @inner(0)) {
+        const dlong idM = vmapM[e * p_Nfp * p_Nfaces + m + f * p_Nfp];
+        if (EToB[f + p_Nfaces * e] == p_bcTypeW) {
+          UH[idM + 0 * offset] = 0.0;
+          UH[idM + 1 * offset] = 0.0;
+          UH[idM + 2 * offset] = 0.0;
+        }
+      }
+      @barrier();
+    }
+  }
+}

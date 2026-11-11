@@ -186,6 +186,10 @@ void registerNrsKernels(occa::properties kernelInfoBC)
       occa::properties mixedBCProps = kernelInfoBC;
       mixedBCProps["defines/p_imposeLS"] = imposeLS ? 1 : 0;
       platform->kernels.add(section + kernelName, fileName, mixedBCProps);
+
+      // corner rule 3 (applyDirichlet.cpp): writes the copy-averaged values at the mixed-face nodes
+      const std::string writeName = "velocityMixedBCWrite" + suffix;
+      platform->kernels.add(section + writeName, oklpath + "/nrs/" + writeName + ".okl", mixedBCProps);
     }
 
     kernelName = "getBCFlux" + suffix;

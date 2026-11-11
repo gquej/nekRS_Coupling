@@ -142,37 +142,93 @@ void applyDirichletVelocity(nrs_t *nrs, double time, occa::memory& o_U,occa::mem
   }
   MPI_Allreduce(MPI_IN_PLACE, sbuf, 2, MPI_DFLOAT, MPI_SUM, platform->comm.mpiComm);
 
-    nrs->velocityMixedBCKernel(mesh->Nelements,
-                                   nrs->fieldOffset,
-                                   time,
-                                   mesh->o_sgeo,
-                                   nrs->o_zeroNormalMaskVelocity,
-                                   mesh->o_x,
-                                   mesh->o_y,
-                                   mesh->o_z,
-                                   mesh->o_vmapM,
-                                   mesh->o_EToB,
-                                   nrs->o_EToB,
-                                   nrs->o_rho,
-                                   nrs->o_mue,
-                                   nrs->neknek ? nrs->neknek->o_pointMap : o_NULL,
-                                   nrs->neknek ? nrs->neknek->o_U : o_NULL,
-                                   nrs->o_usrwrk,
-                                   o_U,
-                                   platform->o_mempool.slice1,
-                                   nrs->o_coupling_data1,
-                                   nrs->o_coupling_data2,
-                                   nrs->o_coupling_mapping, 
-                                   mesh->o_vgeo,
-                                   mesh->o_D, 
-                                   o_Ue, 
-                                   nrs->o_coupling_vmap,
-                                   nrs->o_coupling_bbox,
-                                   nrs->tstep,
-                                   sbuf[0], //total NW outer area
-                                   sbuf[1],
-                                   nrs->coupling_pre_simulation, 
-                                   nrs->coupling_pre_sim_expected_last_step); // total NW outer flux
+    // the original per-face mixed-BC kernel (inside an element the last face of the loop wins)
+    auto mixedKernel = [&](occa::memory &o_out) {
+      nrs->velocityMixedBCKernel(mesh->Nelements,
+                                     nrs->fieldOffset,
+                                     time,
+                                     mesh->o_sgeo,
+                                     nrs->o_zeroNormalMaskVelocity,
+                                     mesh->o_x,
+                                     mesh->o_y,
+                                     mesh->o_z,
+                                     mesh->o_vmapM,
+                                     mesh->o_EToB,
+                                     nrs->o_EToB,
+                                     nrs->o_rho,
+                                     nrs->o_mue,
+                                     nrs->neknek ? nrs->neknek->o_pointMap : o_NULL,
+                                     nrs->neknek ? nrs->neknek->o_U : o_NULL,
+                                     nrs->o_usrwrk,
+                                     o_U,
+                                     o_out,
+                                     nrs->o_coupling_data1,
+                                     nrs->o_coupling_data2,
+                                     nrs->o_coupling_mapping, 
+                                     mesh->o_vgeo,
+                                     mesh->o_D, 
+                                     o_Ue, 
+                                     nrs->o_coupling_vmap,
+                                     nrs->o_coupling_bbox,
+                                     nrs->tstep,
+                                     sbuf[0], //total NW outer area
+                                     sbuf[1],
+                                     nrs->coupling_pre_simulation, 
+                                     nrs->coupling_pre_sim_expected_last_step); // total NW outer flux
+    };
+
+    // Mixed-BC nodes shared by several elements ([CASEDATA] cornerRule, read once). Each element
+    // copy of such a node holds its own element's value, and the copies disagree: the closure's
+    // tangential derivatives are element-local, so this happens at every element edge drawn on the
+    // coupling surface, not only at domain edges and corners.
+    //   3 (default): AVERAGE the copies (ogsAdd of the values and of a copy count, then divide);
+    //                the ogsMax/ogsMin sweeps below then see identical copies.
+    //   0: original nekRS assembly, the ogsMax/ogsMin sweeps alone, i.e. a component-wise min
+    //      over the copies: biased, mixes components of different faces' solutions, and amplifies
+    //      velocity-data noise 2-4x at element edges.
+    // Inside an element the last face still wins with either rule. Rule 3 costs +0.9% per step and
+    // gives ~95% of the gain of a fully assembled least-squares closure (BC_stability/studies/
+    // corners, C4/C5). The classic-Dirichlet pre-simulation steps keep rule 0: their values are the
+    // VPM data, the same for every copy.
+    static int cornerRule = -1;
+    if (cornerRule < 0) {
+      cornerRule = 3;
+      platform->par->extract("casedata", "cornerrule", cornerRule);
+      nrsCheck(cornerRule != 0 && cornerRule != 3, platform->comm.mpiComm, EXIT_FAILURE,
+               "[CASEDATA] cornerRule = %d is not available (0 = original, 3 = average copies)\n",
+               cornerRule);
+      if (platform->comm.mpiRank == 0)
+        printf("mixed BC: cornerRule = %d\n", cornerRule);
+    }
+    const bool averageCopies = cornerRule == 3 &&
+        !(nrs->coupling_pre_simulation && nrs->tstep != nrs->coupling_pre_sim_expected_last_step);
+    if (averageCopies) {
+      static occa::memory o_Usol, o_cnt, o_ones;
+      static occa::kernel writeKernel;
+      if (o_Usol.size() == 0) {
+        o_Usol = platform->device.malloc(nrs->NVfields * nrs->fieldOffset * sizeof(dfloat));
+        o_cnt = platform->device.malloc(nrs->NVfields * nrs->fieldOffset * sizeof(dfloat));
+        o_ones = platform->device.malloc(nrs->NVfields * nrs->fieldOffset * sizeof(dfloat));
+        platform->linAlg->fill(nrs->NVfields * nrs->fieldOffset, 0.0, o_Usol);
+        platform->linAlg->fill(nrs->NVfields * nrs->fieldOffset, 1.0, o_ones);
+        writeKernel = platform->kernels.get("nrs-velocityMixedBCWriteHex3D");
+      }
+      if (sweep == 0) {
+        // per-element values (as rule 0), plus 1 at every mixed-face copy, summed over the copies
+        platform->linAlg->fill(nrs->NVfields * nrs->fieldOffset, 0.0, o_Usol);
+        platform->linAlg->fill(nrs->NVfields * nrs->fieldOffset, 0.0, o_cnt);
+        mixedKernel(o_Usol);
+        writeKernel(mesh->Nelements, nrs->fieldOffset, mesh->o_vmapM, nrs->o_EToB, o_ones, o_cnt);
+        ogsGatherScatterMany(o_Usol, nrs->NVfields, nrs->fieldOffset, ogsDfloat, ogsAdd, mesh->ogs);
+        ogsGatherScatterMany(o_cnt, nrs->NVfields, nrs->fieldOffset, ogsDfloat, ogsAdd, mesh->ogs);
+        // Usol /= cnt (nodes off the mixed faces get 0/0, never read by the write kernel)
+        platform->linAlg->aydx(nrs->NVfields * nrs->fieldOffset, 1.0, o_cnt, o_Usol);
+      }
+      writeKernel(mesh->Nelements, nrs->fieldOffset, mesh->o_vmapM, nrs->o_EToB, o_Usol,
+                  platform->o_mempool.slice1);
+    } else {
+      mixedKernel(platform->o_mempool.slice1);
+    }
     if (sweep == 0)
       oogs::startFinish(platform->o_mempool.slice0,
                         1 + nrs->NVfields,
