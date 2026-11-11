@@ -48,6 +48,7 @@ bool runStep(int corrector);
 double finishStep();
 bool stepConverged();
 void couplingRead (double dt);
+void couplingCorrection(double timeNew);
 void couplingWrite();
 void couplingAdvance(double dt);
 double couplingMaxTimeStep();

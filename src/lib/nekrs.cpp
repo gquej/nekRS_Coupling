@@ -24,6 +24,9 @@
 #include "hypreWrapperDevice.hpp"
 #include "postProcessing.hpp"
 
+// defined in navierStokes/applyDirichlet.cpp (global namespace); used by nekrs::couplingCorrection
+void applyDirichletVelocity(nrs_t *nrs, double time, occa::memory &o_U, occa::memory &o_Ue, occa::memory &o_P);
+
 namespace fs = std::filesystem;
 
 // extern variable from nrssys.hpp
@@ -1092,6 +1095,20 @@ void couplingRead (double dt) {
   nrs->coupling->Read(dt);
   nrs->o_coupling_data1.copyFrom(nrs->coupling->Get_data1());
   nrs->o_coupling_data2.copyFrom(nrs->coupling->Get_data2());
+}
+
+// Corrected mixed-BC closure, called after every converged step. During the step the mixed-BC
+// kernel builds the boundary velocity from the EXTRAPOLATED velocity Ue (EXT2 of the previous
+// steps). That closure is unstable above a face CFL of about 0.3 where the vorticity is matched at
+// the boundary node (outflow), and of about 0.4 at the second GLL node (inflow, when vortices
+// enter). Re-applying the BC with the SOLVED velocity in both slots replaces those boundary values
+// by the ones consistent with the new interior field; they are what the next step's extrapolation
+// and the output see. Stable up to the interior BDF2/EXT2 limit (BC_stability phases 2b-7:
+// coupled slab to face CFL 0.51, standalone curved faces to 0.68). In the classic-Dirichlet
+// pre-simulation steps it rewrites the same VPM values. Cost: one extra applyDirichletVelocity.
+void couplingCorrection(double timeNew)
+{
+  ::applyDirichletVelocity(nrs, timeNew, nrs->o_U, nrs->o_U, nrs->o_P);
 }
 
 void couplingWrite() {

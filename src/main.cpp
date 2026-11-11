@@ -617,6 +617,9 @@ int main(int argc, char** argv)
     do {
       converged = nekrs::runStep(corrector++);
     } while (!converged);
+
+    // corrected mixed-BC closure: recompute the mixed-BC boundary values from the solved velocity
+    nekrs::couplingCorrection(time + dt);
  
     time = nekrs::finishStep();
 
