@@ -48,6 +48,12 @@ bool runStep(int corrector);
 double finishStep();
 bool stepConverged();
 void couplingRead (double dt);
+void couplingDebugDump(int window, int substep);
+#ifdef NEKRS_COUPLING_CPL
+void couplingCplBeginWindow(double &time);
+void couplingCplStart(double time, bool restart);
+void readCouplingCplParameters(std::string *config_file, std::string *instance);
+#endif
 void couplingCorrection(double timeNew);
 void couplingWrite();
 void couplingAdvance(double dt);

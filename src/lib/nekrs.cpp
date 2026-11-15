@@ -51,6 +51,37 @@ static int nekDiaCount = 0;      // diagnostics dumps written by this process
 static bool firstDiaDump = true; // first diagnostics dump of this process
 static std::string couplingDir; // Coupling_dir, taken from the preciceConfig path
 
+#ifdef NEKRS_COUPLING_CPL
+// ---------------------------------------------------------------------------------------------
+// cpl backend: the in-house coupling library (precice_rewrite/cpl, L1 contract) replaces preCICE.
+// Compile-time switch: cmake -DNEKRS_COUPLING_CPL=ON -DCPL_DIR=<precice_rewrite/cpl>.
+// nrs->coupling (the preCICE wrapper) stays nullptr; everything the adapter needs lives here, so
+// nrs_t is unchanged. Touch points: precice_rewrite/A5_audit.md, N1-N11.
+#include "cpl/nek.hpp"
+namespace {
+struct cplState_t {
+  std::unique_ptr<cpl::Nek> nek;
+  std::vector<double> points, wall;   // boundary points (face + 2nd GLL layer, per-rank dedup) and wall points, 3 each
+  std::vector<int> mapping;           // face node -> boundary point (host copy of o_coupling_mapping)
+  std::vector<double> data1, data2;   // host copies of o_coupling_data1/2 (u, omega), 3 per boundary point
+  std::vector<size_t> recvIndex;      // receive slot j holds boundary point recvIndex[j]
+  std::vector<double> Un, Unp1;       // MURPHY's (u, omega) at t_n and t_{n+1}, 6 per slot, receive order
+  std::vector<double> send;           // nek u at the needed MURPHY points, 3 per slot, send order
+  std::vector<dfloat> xs, ys, zs;     // the needed points, send order (the interpolator keeps pointers to them)
+  size_t nSend = 0;
+  cpl::Window w;                      // the open window
+  double elapsed = 0.0;               // time done inside the open window
+  bool inWindow = false;
+  bool done = false;                  // the last window is closed
+  double t0 = 0.0;                    // start time of this run
+  bool restart = false;
+};
+cplState_t *cplState = nullptr;
+double cplStartTime = 0.0;
+bool cplRestart = false;
+} // namespace
+#endif
+
 namespace nekrs {
 
 void reset()
@@ -287,8 +318,17 @@ void couplingSetup(std::string_view config_file,std::string_view solver_name,
   nrs->coupling_bbox[4] = bbz1 - tol_bb;
   nrs->coupling_bbox[5] = bbz2 + tol_bb;
 
+#ifdef NEKRS_COUPLING_CPL
+  nrs->coupling = nullptr; // preCICE wrapper unused
+  nrsCheck(staggered, platform->comm.mpiComm, EXIT_FAILURE, "%s\n",
+           "[CASEDATA] staggered is not supported by the cpl coupling backend (NEKRS_COUPLING_CPL); use the preCICE build");
+  cplState = new cplState_t();
+  cplState->t0 = cplStartTime;
+  cplState->restart = cplRestart;
+#else
   nrs->coupling = new Coupling(solver_name, config_file);
   Coupling * coupling = nrs->coupling;
+#endif
 
   int boundary_points_counter = 0;
   int interior_boundary_points_counter = 0;
@@ -311,8 +351,13 @@ void couplingSetup(std::string_view config_file,std::string_view solver_name,
     }
   }
   double vertices_temp [3* boundary_points_counter]; //temp array to store all the outer vertices
+#ifdef NEKRS_COUPLING_CPL
+  cplState->mapping.resize(boundary_points_counter);
+  std::vector<int> * mapping = &cplState->mapping;
+#else
   coupling->Resize_mapping(boundary_points_counter); //total number of nek outer vertices (as seen by nek)
   std::vector<int> * mapping = coupling->mapping(); //mapping from the nek mesh to the precice buffe
+#endif
   int counter_to_idM[boundary_points_counter];
 
   double interior_vertices_temp [3* interior_boundary_points_counter]; //temp array to store all the inner vertices
@@ -446,16 +491,29 @@ void couplingSetup(std::string_view config_file,std::string_view solver_name,
     }
   }
 
+#ifdef NEKRS_COUPLING_CPL
+  cplState->points.assign(vertices_temp, vertices_temp + 3 * unique_count);
+  cplState->wall.assign(interior_vertices_temp, interior_vertices_temp + 3 * interior_total_count);
+  cplState->data1.assign(3 * unique_count, 0.0);
+  cplState->data2.assign(3 * unique_count, 0.0);
+  double *host_data1 = cplState->data1.data();
+  double *host_data2 = cplState->data2.data();
+  int *host_mapping = cplState->mapping.data();
+#else
   coupling->Set_vertices(vertices_temp, unique_count);
   coupling->Set_interior_vertices(interior_vertices_temp, interior_total_count);
+  double *host_data1 = coupling->Get_data1();
+  double *host_data2 = coupling->Get_data2();
+  int *host_mapping = coupling->Get_mapping();
+#endif
 
-  nrs->o_coupling_data1 = platform->device.malloc(sizeof(double) * unique_count * 3, coupling ->Get_data1());
-  nrs->o_coupling_data2 = platform->device.malloc(sizeof(double) * unique_count * 3, coupling ->Get_data2());
-  nrs->o_coupling_mapping = platform->device.malloc(sizeof(int) * boundary_points_counter, coupling ->Get_mapping());
+  nrs->o_coupling_data1 = platform->device.malloc(sizeof(double) * unique_count * 3, host_data1);
+  nrs->o_coupling_data2 = platform->device.malloc(sizeof(double) * unique_count * 3, host_data2);
+  nrs->o_coupling_mapping = platform->device.malloc(sizeof(int) * boundary_points_counter, host_mapping);
 
-  nrs->o_coupling_data1.copyFrom(coupling->Get_data1());
-  nrs->o_coupling_data2.copyFrom(coupling->Get_data2());
-  nrs->o_coupling_mapping.copyFrom(coupling->Get_mapping());
+  nrs->o_coupling_data1.copyFrom(host_data1);
+  nrs->o_coupling_data2.copyFrom(host_data2);
+  nrs->o_coupling_mapping.copyFrom(host_mapping);
 
   nrs->o_coupling_vmap = platform->device.malloc(mesh->Nelements * mesh->Np * sizeof(dlong), nrs->coupling_vmap);
   nrs->o_coupling_vmap.copyFrom(nrs->coupling_vmap);
@@ -474,6 +532,125 @@ void couplingSetup(std::string_view config_file,std::string_view solver_name,
   nrs->o_coupling_tmp1 = platform->device.malloc(Nblock * sizeof(dfloat), nrs->coupling_tmp1);
   nrs->o_coupling_tmp2 = platform->device.malloc(Nblock * sizeof(dfloat), nrs->coupling_tmp2);
 
+#ifdef NEKRS_COUPLING_CPL
+  // ---- cpl setup (contract S1-S7; audit N2-N3, N11) ----
+  cplState_t &c = *cplState;
+  const size_t np = c.points.size() / 3;
+  const size_t nw = c.wall.size() / 3;
+  // S1: handshake; the grid descriptor and split keys of MURPHY come back
+  c.nek = std::make_unique<cpl::Nek>(platform->comm.mpiComm, std::string(config_file), std::string(solver_name));
+
+  // the cover: MURPHY blocks touched by findpts' own element boxes (the boxes find() uses)
+  auto *finder = new pointInterpolation_t(nrs);
+  std::vector<cpl::CoverEntry> cover;
+  {
+    std::vector<dfloat> bmin, bmax;
+    finder->ptr()->elementBoxes(bmin, bmax);
+    const size_t nel = bmin.size() / 3;
+    std::vector<double> boxes(6 * nel);
+    for (size_t e = 0; e < nel; e++) {
+      for (int d = 0; d < 3; d++) {
+        boxes[6 * e + 2 * d + 0] = bmin[3 * e + d];
+        boxes[6 * e + 2 * d + 1] = bmax[3 * e + d];
+      }
+    }
+    cover = c.nek->cover_from_boxes(boxes.data(), nel);
+  }
+  // S2-S4: points and wall points -> MURPHY; back come the blocks this rank is the contact for
+  const cpl::Blocks &blk = c.nek->setup_begin(c.points.data(), np, c.wall.data(), nw, cover);
+  c.recvIndex = blk.recv_index;
+  nrsCheck(c.recvIndex.size() != np, MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "cpl: the receive plan does not hold every boundary point once");
+
+  // findpts on every point of my contact blocks, rebuilt from the block descriptors. Found = the
+  // rule couplingWrite() applies on the preCICE path: not CODE_NOT_FOUND, and a CODE_BORDER hit only
+  // if it lies on the mesh boundary itself (dist2 <= 10 * newton_tol).
+  const double border_dist2_tol = 10 * 5e-13;
+  const auto isFound = [&](pointInterpolation_t *interp, const size_t k) {
+    const auto &fp_code = interp->data().code;
+    const auto &fp_dist2 = interp->data().dist2;
+    if (fp_code[k] == findpts::CODE_NOT_FOUND) return false;
+    if (fp_code[k] == findpts::CODE_BORDER && fp_dist2[k] > border_dist2_tol) return false;
+    return true;
+  };
+  const size_t wpb = (size_t) blk.words_per_block;
+  const size_t nblk = blk.blocks.size();
+  const size_t b3 = (nblk > 0) ? (size_t) blk.blocks[0].bn * blk.blocks[0].bn * blk.blocks[0].bn : 0;
+  std::vector<uint64_t> flags(nblk * wpb, 0);
+  long n_found = 0;
+  {
+    std::vector<dfloat> xp(nblk * b3), yp(nblk * b3), zp(nblk * b3);
+    for (size_t b = 0; b < nblk; b++) {
+      for (size_t pos = 0; pos < b3; pos++) {
+        double x[3];
+        cpl::BlockPoint(blk.blocks[b], pos, x);
+        xp[b * b3 + pos] = x[0];
+        yp[b * b3 + pos] = x[1];
+        zp[b * b3 + pos] = x[2];
+      }
+    }
+    finder->setPoints((int) (nblk * b3), xp.data(), yp.data(), zp.data());
+    finder->find(pointInterpolation_t::VerbosityLevel::None);
+    for (size_t b = 0; b < nblk; b++) {
+      for (size_t pos = 0; pos < b3; pos++) {
+        if (isFound(finder, b * b3 + pos)) {
+          cpl::SetBit(&flags[b * wpb], pos);
+          n_found++;
+        }
+      }
+    }
+  }
+  delete finder;
+
+  // S5-S7: found bitmasks -> MURPHY; back come the needed bitmasks and MURPHY's state at t0 (U^0).
+  // A restart does not know MURPHY's window number: window0 = -1 takes MURPHY's, the time is checked.
+  c.Un.assign(6 * np, 0.0);
+  c.Unp1.assign(6 * np, 0.0);
+  const cpl::Needs &needs = c.nek->setup_end(flags, cpl::Buf(c.Un), c.t0, c.restart ? -1 : 0);
+  c.nSend = needs.n_send;
+  c.send.assign(3 * c.nSend, 0.0);
+
+  // the interpolator of the run: the needed points only, in send order (bitmask order per block)
+  c.xs.resize(c.nSend);
+  c.ys.resize(c.nSend);
+  c.zs.resize(c.nSend);
+  {
+    std::vector<uint32_t> pos;
+    size_t s = 0;
+    for (size_t b = 0; b < nblk; b++) {
+      pos.clear();
+      cpl::BitPositions(&needs.bits[b * wpb], wpb, pos);
+      nrsCheck(needs.offsets[b] != s, MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "cpl: send offsets do not follow the needed bitmasks");
+      for (const uint32_t q : pos) {
+        double x[3];
+        cpl::BlockPoint(blk.blocks[b], q, x);
+        c.xs[s] = x[0];
+        c.ys[s] = x[1];
+        c.zs[s] = x[2];
+        s++;
+      }
+    }
+    nrsCheck(s != c.nSend, MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "cpl: wrong number of needed points");
+  }
+  nrs->interpolator = new pointInterpolation_t(nrs);
+  nrs->interpolator->setPoints((int) c.nSend, c.xs.data(), c.ys.data(), c.zs.data());
+  nrs->interpolator->find(pointInterpolation_t::VerbosityLevel::None);
+  long n_lost = 0;
+  for (size_t s = 0; s < c.nSend; s++) n_lost += !isFound(nrs->interpolator, s);
+  nrs->o_fields1D = platform->device.malloc(3 * std::max(c.nSend, (size_t) 1) * sizeof(dfloat));
+
+  {
+    long loc[6] = {(long) np, (long) nw, (long) nblk, n_found, (long) c.nSend, n_lost}, glob[6];
+    MPI_Allreduce(loc, glob, 6, MPI_LONG, MPI_SUM, platform->comm.mpiComm);
+    if (platform->comm.mpiRank == 0) {
+      printf("CPL nek adapter [%s]: boundary points = %ld, wall points = %ld, contact blocks = %ld (%ld candidate points), "
+             "found = %ld, needed = %ld, needed but not found again = %ld, t0 = %.12g%s\n",
+             std::string(solver_name).c_str(), glob[0], glob[1], glob[2], glob[2] * (long) (c.nek->grid().bn) * c.nek->grid().bn * c.nek->grid().bn,
+             glob[3], glob[4], glob[5], c.t0, c.restart ? " (restart: window number taken from MURPHY)" : "");
+      fflush(stdout);
+    }
+    nrsCheck(glob[5] > 0, platform->comm.mpiComm, EXIT_FAILURE, "%s\n", "cpl: a needed point was not found again by findpts");
+  }
+#else
   coupling->Setup(mesh_name, interior_mesh_name, direct_mesh_name, data_name, nrs->coupling_bbox, data2_name, direct_data_name, direct_data_name_cum, staggered, M_VPM);
   
   //setting up the interpolator
@@ -528,10 +705,17 @@ void couplingSetup(std::string_view config_file,std::string_view solver_name,
   }
   nrs->o_coupling_cum.copyFrom(nrs->coupling_cum);
   nrs->o_fields1D_cum = platform->device.malloc(n_VPM_mesh * offset * sizeof(dfloat));  
+#endif // NEKRS_COUPLING_CPL
 }
 
 void couplingFinalize() {
+#ifdef NEKRS_COUPLING_CPL
+  cplState->nek->finalize();
+  delete cplState;
+  cplState = nullptr;
+#else
   delete nrs->coupling;
+#endif
   free(nrs->coupling_vmap);
   nrs->o_coupling_data1.free();
   nrs->o_coupling_data2.free();
@@ -548,9 +732,11 @@ void couplingFinalize() {
   nrs->o_coupling_area.free();
   nrs->o_coupling_tmp1.free();
   nrs->o_coupling_tmp2.free();
+#ifndef NEKRS_COUPLING_CPL // the cum field and its samples do not exist with the cpl backend
   nrs->o_coupling_cum.free();
   free(nrs->coupling_cum);
   nrs->o_fields1D_cum.free();
+#endif
   
 
 }
@@ -1091,10 +1277,92 @@ double finishStep()
 
 bool stepConverged() { return nrs->timeStepConverged; }
 
+#ifdef NEKRS_COUPLING_CPL
+// cpl backend, W3: open the next window if none is open. Blocks (sleeping) until MURPHY has closed
+// it; the library checks nek's time against MURPHY's t_n, then nek's clock is reset to t_n so the
+// two codes never drift (contract G4). U^{n+1} lands in Unp1, receive order.
+void couplingCplBeginWindow(double &time) {
+  cplState_t &c = *cplState;
+  if (c.inWindow || c.done) return;
+  c.w = c.nek->begin_window(cpl::Buf(c.Unp1), time);
+  time = c.w.t;
+  c.elapsed = 0.0;
+  c.inWindow = true;
+}
+
+// start time and restart flag of this run, to be given before couplingSetup()
+void couplingCplStart(double time, bool restart) {
+  cplStartTime = time;
+  cplRestart = restart;
+}
+
+void readCouplingCplParameters(std::string *config_file, std::string *instance) {
+  // both quoted in the .par: inipp lowercases unquoted values
+  platform->par->extract("casedata", "cplConfig", *config_file);
+  platform->par->extract("casedata", "cplInstance", *instance);
+  nrsCheck(config_file->empty() || instance->empty(), platform->comm.mpiComm, EXIT_FAILURE, "%s\n",
+           "the cpl coupling backend needs [CASEDATA] cplConfig = \"<path to coupling.cfg>\" and cplInstance = \"<name in nek_instances>\"");
+  // the restart index lives next to coupling.cfg, as it lives next to precice-config.xml on the preCICE path
+  couplingDir = fs::path(*config_file).parent_path().string();
+}
+#endif
+
 void couplingRead (double dt) {
+#ifdef NEKRS_COUPLING_CPL
+  // The substep t -> t + dt takes MURPHY's data at its end: tau = (elapsed + dt) / dt_w, linear blend
+  // of U^n (previous window's end, or MURPHY's t0 state in the first window) and U^{n+1}; the closing
+  // substep takes U^{n+1} itself (audit N6). Host loop, then one copy to the device.
+  cplState_t &c = *cplState;
+  const double left = c.w.dt - c.elapsed;
+  const bool closes = std::fabs(dt - left) < 1.e-10;
+  const double tau = (c.elapsed + dt) / c.w.dt;
+  const size_t np = c.recvIndex.size();
+  for (size_t j = 0; j < np; j++) {
+    const size_t i = c.recvIndex[j];
+    for (int d = 0; d < 3; d++) {
+      const double u0 = c.Un[6 * j + d], u1 = c.Unp1[6 * j + d];
+      const double w0 = c.Un[6 * j + 3 + d], w1 = c.Unp1[6 * j + 3 + d];
+      c.data1[3 * i + d] = closes ? u1 : u0 + tau * (u1 - u0);
+      c.data2[3 * i + d] = closes ? w1 : w0 + tau * (w1 - w0);
+    }
+  }
+  nrs->o_coupling_data1.copyFrom(c.data1.data());
+  nrs->o_coupling_data2.copyFrom(c.data2.data());
+#else
   nrs->coupling->Read(dt);
   nrs->o_coupling_data1.copyFrom(nrs->coupling->Get_data1());
   nrs->o_coupling_data2.copyFrom(nrs->coupling->Get_data2());
+#endif
+}
+
+// Opt-in debug dump (both backends), for comparing two runs: with the environment variable
+// COUPLING_DEBUG_DUMP_DIR set, writes <dir>/nek_recv.<window>.<substep>.<rank>.bin, raw doubles
+// (x, y, z, u[3], omega[3]) per boundary point: the MURPHY data the step about to run will use.
+// Windows above COUPLING_DEBUG_DUMP_WINDOWS (default 3) are skipped.
+void couplingDebugDump(int window, int substep) {
+  const char *dir = std::getenv("COUPLING_DEBUG_DUMP_DIR");
+  if (dir == nullptr || dir[0] == '\0') return;
+  const char *nmax = std::getenv("COUPLING_DEBUG_DUMP_WINDOWS");
+  if (window > ((nmax != nullptr) ? std::atoi(nmax) : 3)) return;
+  mesh_t *mesh = nrs->meshV;
+  const size_t n = nrs->o_coupling_data1.size() / (3 * sizeof(double));
+  std::vector<double> d1(3 * n), d2(3 * n);
+  if (n > 0) {
+    nrs->o_coupling_data1.copyTo(d1.data());
+    nrs->o_coupling_data2.copyTo(d2.data());
+  }
+  const std::string fname = std::string(dir) + "/nek_recv." + std::to_string(window) + "." + std::to_string(substep) + "." + std::to_string(rank) + ".bin";
+  FILE *out = fopen(fname.c_str(), "wb");
+  if (out == nullptr) return;
+  std::vector<char> seen(n, 0);
+  for (dlong id = 0; id < mesh->Nelements * mesh->Np; id++) {
+    const dlong j = nrs->coupling_vmap[id];
+    if (j < 0 || seen[j]) continue;
+    seen[j] = 1;
+    const double rec[9] = {mesh->x[id], mesh->y[id], mesh->z[id], d1[3 * j], d1[3 * j + 1], d1[3 * j + 2], d2[3 * j], d2[3 * j + 1], d2[3 * j + 2]};
+    fwrite(rec, sizeof(double), 9, out);
+  }
+  fclose(out);
 }
 
 // Corrected mixed-BC closure, called after every converged step. During the step the mixed-BC
@@ -1111,6 +1379,42 @@ void couplingCorrection(double timeNew)
   ::applyDirichletVelocity(nrs, timeNew, nrs->o_U, nrs->o_U, nrs->o_P);
 }
 
+#ifdef NEKRS_COUPLING_CPL
+// cpl backend, W5 (audit N8): nek's velocity at the needed MURPHY points (all found, by
+// construction), straight into the send buffer, then end_window. No cum field, no zero fill.
+void couplingWrite() {
+  cplState_t &c = *cplState;
+  const dlong n = (dlong) c.nSend;
+  nrs->interpolator->eval(3, nrs->fieldOffset, nrs->o_U, n, nrs->o_fields1D);
+  if (n > 0) {
+    std::vector<dfloat> U_eval(3 * (size_t) n);
+    nrs->o_fields1D.copyTo(U_eval.data(), 3 * (size_t) n * sizeof(dfloat));
+    for (dlong s = 0; s < n; s++) {
+      c.send[3 * s + 0] = U_eval[s + 0 * n];
+      c.send[3 * s + 1] = U_eval[s + 1 * n];
+      c.send[3 * s + 2] = U_eval[s + 2 * n];
+    }
+  }
+  if (platform->comm.mpiRank == 0) {
+    printf("Interpolating nek velocity onto the needed murphy points, closing cpl window %d%s\n", c.w.index, c.w.last ? " (last)" : "");
+  }
+  c.nek->end_window(cpl::CBuf(c.send));
+  c.Un.swap(c.Unp1); // U^n of the next window
+  c.elapsed = 0.0;
+  c.inWindow = false;
+  c.done = c.w.last;
+}
+
+// nothing goes to the library per substep (audit N9): nek only tracks the time done in the window
+void couplingAdvance(double dt) {
+  if (cplState->inWindow) cplState->elapsed += dt;
+}
+
+// what is left of the open window, the role of preCICE's getMaxTimeStepSize() (audit N5)
+double couplingMaxTimeStep() { return cplState->w.dt - cplState->elapsed; }
+
+bool isCouplingOngoing() { return !cplState->done; }
+#else
 void couplingWrite() {
   const auto Nfields = 3;
   const int np = nrs->coupling->direct_mesh_size();
@@ -1241,6 +1545,7 @@ void couplingWrite() {
 void couplingAdvance(double dt) { nrs->coupling->Advance(dt); }
 
 double couplingMaxTimeStep() { return nrs->coupling->GetMaxTimeStep(); }
+#endif // NEKRS_COUPLING_CPL
 
 // [CASEDATA] restartEveryWindows: write the "restart" checkpoint at every k-th coupling window
 // boundary (default 1 = every window, 0 = never). Not checked against MURPHY: a coupled restart
@@ -1304,7 +1609,9 @@ double coupling_dt(double coupling_max_dt, double dt_solver, double tol_floor_dt
   return dt;
 }
 
+#ifndef NEKRS_COUPLING_CPL
 bool isCouplingOngoing() {return nrs->coupling->IsCouplingOngoing(); }
+#endif
 
 void readCouplingParameters(std::string *config_file, bool *periodic_dir, double * periodic_bounds, int *M_VPM, bool *staggered, double *time, int *writeStepOffset, bool *restart, bool *pre_simulation, int *pre_sim_expected_last_step) {
   platform->par->extract("casedata", "preciceConfig", *config_file);

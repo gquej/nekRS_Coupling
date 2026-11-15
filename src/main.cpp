@@ -559,6 +559,14 @@ int main(int argc, char** argv)
   if (staggered) tol_bb = base_tol_bb + 1. /((double) M_VPM);
   else tol_bb = base_tol_bb;
 
+#ifdef NEKRS_COUPLING_CPL
+  // cpl backend (audit N1): coupling.cfg and this instance's name come from two quoted .par entries;
+  // they take the place of the preCICE config file and participant name in couplingSetup()
+  std::string cpl_instance;
+  nekrs::readCouplingCplParameters(&config_file, &cpl_instance);
+  solver_name = cpl_instance;
+  nekrs::couplingCplStart(time, restart);
+#endif
   nekrs::couplingSetup(config_file, solver_name, mesh_name, interior_mesh_name,
                       direct_mesh_name, data_name, data2_name,
                       direct_data_name, direct_data_name_cum, tol_bb,
@@ -572,12 +580,23 @@ int main(int argc, char** argv)
   
   const int restartEveryWindows = nekrs::couplingRestartEveryWindows();
   int nWindowsClosed = 0;
+  int nSubstepsInWindow = 0;
   while (!isLastStep && nekrs::isCouplingOngoing()) {
+#ifdef NEKRS_COUPLING_CPL
+    // cpl backend: a window opens here when none is open (waits for MURPHY, sleeping); nek's clock is
+    // reset to MURPHY's window start (audit N6)
+    nekrs::couplingCplBeginWindow(time);
+#endif
     MPI_Barrier(comm);
     const double timeStartStep = MPI_Wtime();
 
     ++tStep;
     isLastStep = nekrs::lastStep(time, tStep, elapsedTime);
+#ifdef NEKRS_COUPLING_CPL
+    // MURPHY alone ends the run (last-window flag); nek's endTime / numSteps are ignored (audit N4, Q4)
+    isLastStep = 0;
+    nekrs::lastStep(0);
+#endif
 
     double dt;
     if (isLastStep && nekrs::endTime() > 0)
@@ -611,6 +630,7 @@ int main(int argc, char** argv)
 
     //Coupling: reading the murphy velocity and vorticity
     nekrs::couplingRead(dt);
+    nekrs::couplingDebugDump(nWindowsClosed + 1, ++nSubstepsInWindow);
     
     int corrector = 1;
     bool converged = false;
@@ -669,6 +689,7 @@ int main(int argc, char** argv)
     //----------------------------------------------------------------------------
     //Coupling write
     if (windowEnd) {
+      nSubstepsInWindow = 0;
       nekrs::couplingWrite();
       // This substep closes the current preCICE time window: dump the restart checkpoint
       // here (and only here) so that checkpoints exist at coupling-window boundaries only,

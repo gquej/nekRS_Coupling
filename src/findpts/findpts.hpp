@@ -119,6 +119,12 @@ public:
 
   crystal *crystalRouter();
 
+  // Rigorous axis-aligned bounding box of every local element, exactly the boxes find() uses
+  // (gslib obbox: bounds of the element's polynomial geometry via lob_bnd, inflated by bbox_tol).
+  // Host copies, 3 values per element: minBound[3 * e + d], maxBound[3 * e + d]. Empty on a rank
+  // without elements. Used by the coupling library to build its cover (L1 contract, O2).
+  void elementBoxes(std::vector<dfloat> &minBound, std::vector<dfloat> &maxBound) const;
+
   // For use in, e.g., nek-nek
   // If altering code, proc, el, r, or dist2 after a find call,
   // update device arrays with this function

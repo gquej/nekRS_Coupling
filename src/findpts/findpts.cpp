@@ -1669,6 +1669,16 @@ void findpts_t::eval(const dlong npt,
 
 crystal *findpts_t::crystalRouter() { return this->cr; }
 
+void findpts_t::elementBoxes(std::vector<dfloat> &minBound, std::vector<dfloat> &maxBound) const
+{
+  const size_t n = this->o_min.isInitialized() ? this->o_min.size() / sizeof(dfloat) : 0;
+  minBound.resize(n);
+  maxBound.resize(n);
+  if (n == 0) return;
+  this->o_min.copyTo(minBound.data(), n * sizeof(dfloat));
+  this->o_max.copyTo(maxBound.data(), n * sizeof(dfloat));
+}
+
 void findpts_t::update(data_t &data)
 {
   auto npt = data.code.size();

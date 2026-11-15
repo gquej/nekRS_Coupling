@@ -328,6 +328,23 @@ find_package(precice REQUIRED CONFIG)
 target_link_libraries(nekrs-lib PUBLIC precice::precice)
 target_include_directories(nekrs-lib PUBLIC ${NEKRS_PRECICE_DIR}/include)
 
+# Coupling backend switch (compile time): with -DNEKRS_COUPLING_CPL=ON the coupling goes through the
+# in-house library cpl (source tree given by -DCPL_DIR=<...>/precice_rewrite/cpl, built here with
+# nekRS's compiler) instead of preCICE. preCICE stays linked (coupling.hpp); OFF changes nothing.
+option(NEKRS_COUPLING_CPL "Couple through the in-house cpl library instead of preCICE" OFF)
+if(NEKRS_COUPLING_CPL)
+  if(NOT CPL_DIR)
+    message(FATAL_ERROR "NEKRS_COUPLING_CPL=ON needs -DCPL_DIR=<path to precice_rewrite/cpl>")
+  endif()
+  add_subdirectory(${CPL_DIR} ${CMAKE_BINARY_DIR}/cpl EXCLUDE_FROM_ALL)
+  set_target_properties(cpl PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_link_libraries(nekrs-lib PRIVATE cpl)
+  target_compile_definitions(nekrs-lib PUBLIC NEKRS_COUPLING_CPL)
+  message(STATUS "nekRS coupling backend: cpl from ${CPL_DIR}")
+else()
+  message(STATUS "nekRS coupling backend: preCICE")
+endif()
+
 find_library(NEKRS_PETSC_LIBRARY NAMES petsc
              PATHS "${NEKRS_PETSC_DIR}/lib" "${NEKRS_PETSC_DIR}/lib64" NO_DEFAULT_PATH)
 if(NOT NEKRS_PETSC_LIBRARY)
