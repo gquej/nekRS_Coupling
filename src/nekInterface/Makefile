@@ -7,7 +7,27 @@ left:= (
 right:= )
 USR_LFLAGS_:=$(shell echo $(USR_LFLAGS) | sed -E "s@-L$(left)[^ ]+$(right)@-Wl,-rpath,\1 -L\1@g")
 
-NI_LDFLAGS = $(LDFLAGS) -Wl,-rpath,. -L$(OBJDIR) -lnek5000 -ldl $(USR_LFLAGS_)
+# macOS only: Apple's new linker (ld-prime, ld-1053+) does NOT size a Fortran
+# COMMON block to the largest declaration across the objects it links -- it picks
+# an arbitrary smaller one.  nek5000's scratch commons (/CTMP0/, /CTMP1/, /SCRNS/,
+# /SCRUZ/, ...) are declared at many different sizes across core/*.f, so the block
+# ends up far too small and routines silently write over each other (e.g. glmapm1's
+# ZSM1/ZTM1 in /CTMP1/ overrun into /SCRNS/ and corrupt XRM1, producing
+# "Vanishing Jacobian" on a perfectly valid mesh once nelt is large enough).
+# The classic linker sizes commons correctly.  Linux/GNU ld is unaffected.
+NEK_LD_COMMONS := $(shell [ "$$(uname)" = "Darwin" ] && echo -Wl,-ld_classic)
+
+# macOS only: gfortran's -shared implies -undefined dynamic_lookup, and with dyld's chained
+# fixups the linker then emits a flat-namespace bind for symbols it has ALREADY resolved
+# inside this image (parRSB's IS_CSC/IS_CSR/IS_DIAG, nek5000's adj_logical_, ...). Nothing
+# provides those at load time -- libnekrs exports gslib's symbols but not parRSB's -- so
+# dlopen(RTLD_NOW) fails with "symbol not found in flat namespace '_IS_CSC'" and nekRS dies
+# in set_usr_handles with "loading nek ... Error". Disabling chained fixups makes those
+# references bind internally; the genuinely external ones still resolve from libnekrs.
+# Only bites when .cache/nek5000 is rebuilt from scratch, which is why it can lie dormant.
+NEK_LD_NOCHAIN := $(shell [ "$$(uname)" = "Darwin" ] && echo -Wl,-no_fixup_chains)
+
+NI_LDFLAGS = $(LDFLAGS) $(NEK_LD_COMMONS) $(NEK_LD_NOCHAIN) -Wl,-rpath,. -L$(OBJDIR) -lnek5000 -ldl $(USR_LFLAGS_)
 
 $(OBJDIR)/nekInterface.o: $(NEKRS_NEKINTERFACE_DIR)/nekInterface.f $(LIB) 
 	$(FC) -c $(FL2) $< -o $@ 

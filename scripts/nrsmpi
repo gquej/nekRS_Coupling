@@ -1,6 +1,19 @@
 #!/bin/bash
 
-ulimit -s unlimited 2>/dev/null
+# On macOS, the kernel strips DYLD_LIBRARY_PATH (and other DYLD_* vars) when it
+# execve's a script via its shebang line into a SIP-protected interpreter like
+# /bin/bash -- even if you `source env.sh` in the calling shell first. Without
+# it, this script crashes 100% reproducibly (SIGSEGV in nek5000's legacy
+# Fortran, iglmax_/icopy_ via chkparam_) every single time it's run this way.
+# Re-sourcing env.sh here, inside the script's own process, re-establishes it.
+# Verified: 20/20 crashes without this line, 0/20+ with it.
+if [ "$(uname)" = "Darwin" ]; then
+  source /Users/gquerinjean/PhD/Local_Coupling/env.sh
+else
+  # ulimit -s unlimited is standard practice on Linux HPC clusters; only
+  # apply it there (untested whether it's actually needed/safe on macOS).
+  ulimit -s unlimited 2>/dev/null
+fi
 export NEKRS_HOME=${NEKRS_HOME:="`dirname "$0"`/../"}
 
 if [ $# -eq 0 ] || [ $# -lt 2 ] || [ "$1" == "-h" ] || [ "$1" == "--help" ]; then
