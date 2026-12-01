@@ -673,6 +673,14 @@ c-----------------------------------------------------------------------
       include 'SIZE'
       include 'mpif.h'
 
+c     An error ends the whole job: nek may run on a subset of the ranks of
+c     a host code (nek inside MURPHY); finalizing MPI on the nek ranks only
+c     would leave the other ranks waiting forever.
+      if (ierr.ne.0) then
+         call flush_io
+         call mpi_abort (mpi_comm_world,ierr,ierr_)
+      endif
+
       call mpi_finalize (ierr_)
       call cexit(ierr)
  

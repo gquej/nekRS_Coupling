@@ -11,21 +11,18 @@
 #include "neknek.hpp"
 #include "cvode.hpp"
 #include "fldFile.hpp"
-#include "coupling/coupling.hpp"
 
 std::vector<std::string> fieldsToSolve(setupAide& options);
 
 struct nrs_t {
 
-  Coupling *coupling;
+  // coupling with an external solver through the mixed BC (bcType 3); filled by nekrsCoupling.cpp
   occa::memory o_coupling_data1;
   occa::memory o_coupling_data2;
   occa::memory o_coupling_mapping;
   dlong *coupling_vmap;
   occa::memory o_coupling_vmap;
-  dfloat *coupling_bbox;
-  occa::memory o_coupling_bbox;
-  pointInterpolation_t *interpolator;
+  pointInterpolation_t *interpolator = nullptr;
   occa::memory o_fields1D;
   //data arrays for the correction of NW outer flux
   dfloat* coupling_flux;
@@ -36,11 +33,7 @@ struct nrs_t {
   occa::memory o_coupling_area;
   occa::memory o_coupling_tmp1;
   occa::memory o_coupling_tmp2;
-  dfloat *coupling_cum;
-  occa::memory o_coupling_cum;
-  occa::memory o_fields1D_cum;
-  bool coupling_pre_simulation;
-  int coupling_pre_sim_expected_last_step;
+  bool coupling_classic_dirichlet = false; // classic Dirichlet (host velocity) instead of the mixed condition
 
 
   static constexpr double targetTimeBenchmark {0.2};

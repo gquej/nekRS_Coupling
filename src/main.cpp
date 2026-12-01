@@ -84,6 +84,7 @@
 #include <filesystem>
 
 #include "nekrs.hpp"
+#include "nekrsCoupling.hpp"
 
 #define DEBUG
 
@@ -479,9 +480,6 @@ int main(int argc, char** argv)
     return EXIT_SUCCESS;
   }
 
-  int tStep = 0;
-  double time = nekrs::startTime();
-
   double elapsedTime = 0;
   {
     MPI_Barrier(comm);
@@ -493,227 +491,76 @@ int main(int argc, char** argv)
       std::cout << "initialization took " << elapsedTime << " s" << std::endl;
   }
 
-  int isLastStep = 1;
-  if (nekrs::endTime() > nekrs::startTime() || nekrs::numSteps() > tStep) {
-    isLastStep = 0;
-  }
-  nekrs::lastStep(isLastStep);
-
-  nekrs::udfExecuteStep(time, tStep, /* outputStep */ 0);
-  nekrs::resetTimer("udfExecuteStep");
-
-  double elapsedStepSum = 0;
-
-  double tSolveStepMin = std::numeric_limits<double>::max();
-  double tSolveStepMax = std::numeric_limits<double>::min();
-
-  if (rank == 0) {
-    if (isLastStep)
-      std::cout << "endTime or numSteps reached already -> skip timestepping\n"; 
-    else if (nekrs::endTime() > nekrs::startTime())
-      std::cout << "\ntimestepping to time " << nekrs::endTime() << " ...\n";
-    else
-      std::cout << "\ntimestepping for " << nekrs::numSteps() << " steps ...\n";
-  }
-
-  fflush(stdout);
-  MPI_Pcontrol(1);
-
   //----------------------------------------------------------------------------------------------
-  //------------------------------- Coupling setup -----------------------------------------------
+  // nek alone. Coupled runs are driven by the host code (MURPHY) through nekrs::coupling
+  // (src/lib/nekrsCoupling.hpp); this executable runs the same sub-steps without a host, under
+  // FROZEN mixed-BC data: with NEKRS_NIM_SPIKE=1, u = NEKRS_NIM_SPIKE_UINF ("ux,uy,uz") and omega = 0
+  // at the boundary points, in windows of NEKRS_NIM_SPIKE_WINDOW (default: the .par dt, i.e. one step
+  // per window). A case with mixed-BC faces cannot run here without that switch. The .par's endTime
+  // or numSteps end the run (checked at window ends).
+  nekrs::coupling::init();
+  {
+    const size_t np = nekrs::coupling::numBoundaryPoints();
+    long npGlobal = (long) np;
+    MPI_Allreduce(MPI_IN_PLACE, &npGlobal, 1, MPI_LONG, MPI_SUM, comm);
 
-  std::string_view solver_name = "Nek";
-  std::string_view mesh_name = "Nek-Mesh";
-  std::string_view interior_mesh_name = "Nek-Interior-Mesh";
-  std::string_view direct_mesh_name = "Murphy-Mesh";
-  std::string_view data_name = "Murphy_u";
-  std::string_view data2_name = "Murphy_w";
-  std::string_view direct_data_name = "Nek_u";
-  std::string_view direct_data_name_cum = "Nek_cum";
-  int writeStepOffset = 0;
-  bool restart = false;
-  double tol_floor_dt = 0.1; //tolerance for the coupling nek dt versus dt required by nek (coupling_dt < 1.1 * nek_dt)
-  double final_step_tol = 1.e-10; //tolerance to decided whether this nek dt is the last one for the current coupling window
-  double base_tol_bb = 1.e-4;
-  std::string config_file;
-  // These are all filled by readCouplingParameters() via inipp's extract(), which
-  // leaves its destination UNTOUCHED (and returns false, a return value that is
-  // ignored) whenever the key is absent from [CASEDATA]. Any key not present in the
-  // .par file therefore leaves the variable uninitialized, and reading it is UB
-  // whose result depends on the compiler/stack layout. This bit real: `staggered`
-  // is commented out (`#staggered=1`) in the airfoil/uniform case, so it read as
-  // false under Docker's clang-15 build but true under the native macOS gcc-16
-  // build -- silently enabling the staggered half-cell-offset interpolation path in
-  // couplingSetup()/couplingWrite() and making the 3 components of Nek_cum/Nek_u
-  // land on points offset by 0.5*h_VPM from each other. Always give these explicit
-  // defaults so an absent key means "off", not "whatever was on the stack".
-  bool periodic_dir[3] = {false, false, false};
-  double periodic_bounds[6] = {0., 0., 0., 0., 0., 0.};
-  int M_VPM = 1;
-  bool staggered = false;
-  bool pre_simulation = false;
-  int pre_sim_expected_last_step = -1;
-
-  nekrs::readCouplingParameters(&config_file, periodic_dir, periodic_bounds, &M_VPM, &staggered, &time, &writeStepOffset, &restart, &pre_simulation, &pre_sim_expected_last_step);
-  double tol_bb;
-  if (staggered) tol_bb = base_tol_bb + 1. /((double) M_VPM);
-  else tol_bb = base_tol_bb;
-
-#ifdef NEKRS_COUPLING_CPL
-  // cpl backend (audit N1): coupling.cfg and this instance's name come from two quoted .par entries;
-  // they take the place of the preCICE config file and participant name in couplingSetup()
-  std::string cpl_instance;
-  nekrs::readCouplingCplParameters(&config_file, &cpl_instance);
-  solver_name = cpl_instance;
-  nekrs::couplingCplStart(time, restart);
-#endif
-  nekrs::couplingSetup(config_file, solver_name, mesh_name, interior_mesh_name,
-                      direct_mesh_name, data_name, data2_name,
-                      direct_data_name, direct_data_name_cum, tol_bb,
-                      periodic_dir, periodic_bounds, M_VPM, staggered, pre_simulation, pre_sim_expected_last_step);
-  // body force dump (forces.dat), see forcesSetup() in nekrs.cpp; time is still the start time here
-  nekrs::forcesSetup(time, restart);
-  // CFL / mesh Reynolds dump (dia<case>0.f*), see diagnosticsSetup() in nekrs.cpp
-  nekrs::diagnosticsSetup();
-  //------------------------------- Coupling setup -----------------------------------------------
-  //----------------------------------------------------------------------------------------------
-  
-  const int restartEveryWindows = nekrs::couplingRestartEveryWindows();
-  int nWindowsClosed = 0;
-  int nSubstepsInWindow = 0;
-  while (!isLastStep && nekrs::isCouplingOngoing()) {
-#ifdef NEKRS_COUPLING_CPL
-    // cpl backend: a window opens here when none is open (waits for MURPHY, sleeping); nek's clock is
-    // reset to MURPHY's window start (audit N6)
-    nekrs::couplingCplBeginWindow(time);
-#endif
-    MPI_Barrier(comm);
-    const double timeStartStep = MPI_Wtime();
-
-    ++tStep;
-    isLastStep = nekrs::lastStep(time, tStep, elapsedTime);
-#ifdef NEKRS_COUPLING_CPL
-    // MURPHY alone ends the run (last-window flag); nek's endTime / numSteps are ignored (audit N4, Q4)
-    isLastStep = 0;
-    nekrs::lastStep(0);
-#endif
-
-    double dt;
-    if (isLastStep && nekrs::endTime() > 0)
-      dt = nekrs::endTime() - time;
-    else
-      dt = nekrs::dt(tStep);
-
-    int outputStep = nekrs::outputStep(time + dt, tStep);
-    if (nekrs::writeInterval() == 0) outputStep = 0;
-    if (isLastStep) outputStep = 1;
-    if (nekrs::writeInterval() < 0) outputStep = 0;
-    nekrs::outputStep(outputStep);
-    if (outputStep) nekrs::outfld(time, tStep, writeStepOffset, restart);
-
-    if (tStep <= 1000) nekrs::verboseInfo(true); 
-
-    //----------------------------------------------------------------------------
-    //Coupling dt
-    double coupling_max_dt = nekrs::couplingMaxTimeStep();
-    // The reference fed to the window fit must not be the previous step's fitted dt when
-    // the dt is constant, otherwise the fit-up compounds window after window. The
-    // isLastStep dt above is a deliberate one-off shortening onto endTime, so keep it.
-    const double dt_ref = (isLastStep && nekrs::endTime() > 0) ? dt
-                                                               : nekrs::couplingReferenceDt(dt);
-    dt = nekrs::coupling_dt(coupling_max_dt, dt_ref, tol_floor_dt);
-    // goes with the regular dump above: same fields, but the dt this step will actually take
-    if (outputStep) nekrs::diagnosticsDump(time, tStep, dt, writeStepOffset, restart);
-    //----------------------------------------------------------------------------
-
-    nekrs::initStep(time, dt, tStep);
-
-    //Coupling: reading the murphy velocity and vorticity
-    nekrs::couplingRead(dt);
-    nekrs::couplingDebugDump(nWindowsClosed + 1, ++nSubstepsInWindow);
-    
-    int corrector = 1;
-    bool converged = false;
-    do {
-      converged = nekrs::runStep(corrector++);
-    } while (!converged);
-
-    // corrected mixed-BC closure: recompute the mixed-BC boundary values from the solved velocity
-    nekrs::couplingCorrection(time + dt);
- 
-    time = nekrs::finishStep();
-
-    // this substep closes the current preCICE time window
-    const bool windowEnd = abs(dt - coupling_max_dt) < final_step_tol;
-    nekrs::forcesCompute(time, tStep, windowEnd);
-
-    
-
-    if(nekrs::updateFileCheckFreq()) {
-      if(tStep % nekrs::updateFileCheckFreq()) 
-        nekrs::processUpdFile();
+    double uinf[3] = {0, 0, 0};
+    const char *spike = std::getenv("NEKRS_NIM_SPIKE");
+    const bool frozen = (spike != nullptr && std::atoi(spike) != 0);
+    if (frozen) {
+      const char *u = std::getenv("NEKRS_NIM_SPIKE_UINF");
+      if (u == nullptr || std::sscanf(u, "%lf,%lf,%lf", &uinf[0], &uinf[1], &uinf[2]) != 3) {
+        if (rank == 0) std::cout << "FATAL ERROR: NEKRS_NIM_SPIKE needs NEKRS_NIM_SPIKE_UINF=ux,uy,uz\n";
+        fflush(stdout);
+        MPI_Abort(commGlobal, EXIT_FAILURE);
+      }
+      if (rank == 0)
+        printf("nek alone: frozen boundary data u = (%g, %g, %g), omega = 0\n", uinf[0], uinf[1], uinf[2]);
+    } else if (npGlobal > 0) {
+      if (rank == 0)
+        std::cout << "FATAL ERROR: this case has mixed-BC (coupling) faces; nekrs alone runs it only under "
+                  << "frozen data (NEKRS_NIM_SPIKE=1 NEKRS_NIM_SPIKE_UINF=ux,uy,uz)\n";
+      fflush(stdout);
+      MPI_Abort(commGlobal, EXIT_FAILURE);
     }
+    std::vector<double> U(6 * np, 0.0);
+    for (size_t i = 0; i < np; i++)
+      for (int d = 0; d < 3; d++) U[6 * i + d] = uinf[d];
+    nekrs::coupling::setInitialData({U.data(), U.size()});
 
-    if (nekrs::printInfoFreq()) {
-      if (tStep % nekrs::printInfoFreq() == 0)
-        nekrs::printInfo(time, tStep, false, true);
+    double time = nekrs::coupling::time();
+    const double t0 = time;
+    double dtw = nekrs::dt(1);
+    if (const char *w = std::getenv("NEKRS_NIM_SPIKE_WINDOW")) dtw = std::atof(w);
+    const bool toEndTime = nekrs::endTime() > t0;
+
+    if (rank == 0) {
+      if (toEndTime)
+        std::cout << "\ntimestepping to time " << nekrs::endTime() << " ...\n";
+      else
+        std::cout << "\ntimestepping for " << nekrs::numSteps() << " steps ...\n";
     }
-
-    
-
-    MPI_Barrier(comm);
-    const double elapsedStep = MPI_Wtime() - timeStartStep;
-    tSolveStepMin = std::min(elapsedStep, tSolveStepMin);
-    tSolveStepMax = std::max(elapsedStep, tSolveStepMax);
-    nekrs::updateTimer("minSolveStep", tSolveStepMin);
-    nekrs::updateTimer("maxSolveStep", tSolveStepMax);
-
-    elapsedStepSum += elapsedStep;
-    elapsedTime += elapsedStep;
-    nekrs::updateTimer("elapsedStep", elapsedStep);
-    nekrs::updateTimer("elapsedStepSum", elapsedStepSum);
-    nekrs::updateTimer("elapsed", elapsedTime);
-
-    if (nekrs::printInfoFreq()) {
-      if (tStep % nekrs::printInfoFreq() == 0)
-        nekrs::printInfo(time, tStep, true, false);
+    fflush(stdout);
+    MPI_Pcontrol(1);
+    while (true) {
+      double dtwNow = dtw;
+      if (toEndTime) {
+        if (time >= nekrs::endTime() - 1e-12) break;
+        dtwNow = std::min(dtw, nekrs::endTime() - time);
+      } else if (nekrs::coupling::tStep() >= nekrs::numSteps()) {
+        break;
+      }
+      nekrs::coupling::setWindowData({U.data(), U.size()});
+      nekrs::coupling::runWindow(time, dtwNow, false, {});
+      time = nekrs::coupling::time();
     }
-
-    if(nekrs::runTimeStatFreq()) {
-      if (tStep % nekrs::runTimeStatFreq() == 0 || isLastStep)
-        nekrs::printRuntimeStatistics(tStep);
-    }
-
-    if (tStep % 100 == 0) fflush(stdout);
-
-    //----------------------------------------------------------------------------
-    //Coupling write
-    if (windowEnd) {
-      nSubstepsInWindow = 0;
-      nekrs::couplingWrite();
-      // This substep closes the current preCICE time window: dump the restart checkpoint
-      // here (and only here) so that checkpoints exist at coupling-window boundaries only,
-      // in step with MURPHY's own checkpoint. Set writeInterval < 0 in the .par to disable
-      // the per-substep dump above, otherwise both fire. [CASEDATA] restartEveryWindows = k
-      // keeps only every k-th one (counted from the start of this run), see nekrs.cpp.
-      ++nWindowsClosed;
-      if (restartEveryWindows > 0 && (nWindowsClosed % restartEveryWindows) == 0)
-        nekrs::outfld(time, tStep, "restart", writeStepOffset, restart);
-    }
-    nekrs::couplingAdvance(dt);
-    //----------------------------------------------------------------------------
-
+    MPI_Pcontrol(0);
   }
-  MPI_Pcontrol(0);
 
   delete cmdOpt;
 
-  //finalize coupling
-  nekrs::couplingFinalize();
-  nekrs::forcesFinalize();
-
-
-  const int exitValue = nekrs::finalize();
+  const int exitValue = nekrs::exitValue();
+  nekrs::coupling::finalize();
 
   MPI_Barrier(commGlobal);
   MPI_Finalize();

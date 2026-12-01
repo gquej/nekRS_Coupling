@@ -57,13 +57,16 @@
     @ restrict const dfloat *D,
     @ restrict const dfloat *Ue,
     @ restrict const dlong *coupling_vmap,
-    @ restrict const dlong *bounding_box,
     const dlong tstep,
     const dfloat NW_area,
     const dfloat NW_flux, 
-    const bool pre_simulation,
-    const int pre_sim_expected_last_step)
+    const bool classic_dirichlet)
 {
+
+for (dlong e = 0; e < Nelements; e++; @outer(0)) {
+for (int f = 0; f < p_Nfaces; f++) {
+
+for (int m = 0; m < p_Nfp; ++m; @inner(0)) {
 //The following arrays contain the necessry info to treat each face 
 int list_ind_beg[6] = {1, 1, 0, 0, 1, 0}; //beginning index to compute the derivative in the normal direction
 int list_ind_end[6] = {p_Nq, p_Nq, p_Nq - 1, p_Nq - 1, p_Nq, p_Nq - 1};//end index to compute the derivative in the normal direction
@@ -73,17 +76,11 @@ int list_off[6] = {2,1,0,1,0,2}; //offset: x = 0, y = 1, z = 2
 int list_off_second[6][3] = {{0,0,1}, {0,1,0}, {-1,0,0}, {0,-1,0}, {1,0,0}, {0,0,-1}}; // for each face, what is the offset we must apply on the idx/idy/idz indices to have the first interior point
 int list_off_sec[6] = {1,1,-1,-1,1,-1}; //same as list_off_second but only the non-zero info
 double du[9]; // local velocity gradient, stored as [ur,us,ut,vr,vs,vt,wr,ws,wt]
-
-
-for (dlong e = 0; e < Nelements; e++; @outer(0)) {
-for (int f = 0; f < p_Nfaces; f++) {
-
 int ind_beg   = list_ind_beg[f];
 int ind_end   = list_ind_end[f];
 int off = list_off[f];
 int off_sec = list_off_sec[f];
 
-for (int m = 0; m < p_Nfp; ++m; @inner(0)) {
 
 const int n = m + f * p_Nfp;
 const int sk = e * p_Nfp * p_Nfaces + n;
@@ -184,8 +181,8 @@ if (bcType == p_bcTypeV || bcType == p_bcTypeINT) {
         int idx_loc = idx;
         int idy_loc = idy;
         int idz_loc = idz;
-        int *ids[3] = {&idx_loc, &idy_loc, &idz_loc};
-        *(ids[(0 + off ) % 3]) = k; // in this loop, the "r" index is replaced by k since we compute the derivative in the r direction
+        const int a0 = (0 + off) % 3;
+        if (a0 == 0) idx_loc = k; else if (a0 == 1) idy_loc = k; else idz_loc = k; // in this loop, the "r" index is replaced by k since we compute the derivative in the r direction
 
         const dlong idM_local = e * p_Np + idz_loc * p_Nq * p_Nq + idy_loc * p_Nq + idx_loc;
         const dfloat Dr = D[ind_w * p_Nq + k];
@@ -210,10 +207,12 @@ if (bcType == p_bcTypeV || bcType == p_bcTypeINT) {
         int idx_loc = idx;
         int idy_loc = idy;
         int idz_loc = idz;
-        int *ids[3] = {&idx_loc, &idy_loc, &idz_loc};
-        int id_der = *(ids[(1 + off) % 3]);
-        *(ids[(0 + off ) % 3]) += omega_layer * off_sec; //we compute the derivative on the node where omega is imposed (boundary plane, or first interior point: + 1 or -1)
-        *(ids[(1 + off ) % 3]) = k;  // in this loop, the "s" index is replaced by k since we compute the derivative in the s direction
+        const int a0 = (0 + off) % 3;
+        const int a1 = (1 + off) % 3;
+        const int id_der = (a1 == 0) ? idx : ((a1 == 1) ? idy : idz);
+        //we compute the derivative on the node where omega is imposed (boundary plane, or first interior point: + 1 or -1)
+        if (a0 == 0) idx_loc += omega_layer * off_sec; else if (a0 == 1) idy_loc += omega_layer * off_sec; else idz_loc += omega_layer * off_sec;
+        if (a1 == 0) idx_loc = k; else if (a1 == 1) idy_loc = k; else idz_loc = k;  // in this loop, the "s" index is replaced by k since we compute the derivative in the s direction
 
         const dlong idM_local = e * p_Np + idz_loc * p_Nq * p_Nq + idy_loc * p_Nq + idx_loc;       
         const dfloat Ds = D[id_der * p_Nq + k]; 
@@ -234,10 +233,12 @@ if (bcType == p_bcTypeV || bcType == p_bcTypeINT) {
         int idx_loc = idx;
         int idy_loc = idy;
         int idz_loc = idz;
-        int *ids[3] = {&idx_loc, &idy_loc, &idz_loc};
-        int id_der = *(ids[(2 + off) % 3]);
-        *(ids[(0 + off ) % 3]) += omega_layer * off_sec; //we compute the derivative on the node where omega is imposed (boundary plane, or first interior point: + 1 or -1)
-        *(ids[(2 + off ) % 3]) = k; // in this loop, the "t" index is replaced by k since we compute the derivative in the t direction
+        const int a0 = (0 + off) % 3;
+        const int a2 = (2 + off) % 3;
+        const int id_der = (a2 == 0) ? idx : ((a2 == 1) ? idy : idz);
+        //we compute the derivative on the node where omega is imposed (boundary plane, or first interior point: + 1 or -1)
+        if (a0 == 0) idx_loc += omega_layer * off_sec; else if (a0 == 1) idy_loc += omega_layer * off_sec; else idz_loc += omega_layer * off_sec;
+        if (a2 == 0) idx_loc = k; else if (a2 == 1) idy_loc = k; else idz_loc = k; // in this loop, the "t" index is replaced by k since we compute the derivative in the t direction
 
         const dlong idM_local = e * p_Np + idz_loc * p_Nq * p_Nq + idy_loc * p_Nq + idx_loc;
         const dfloat Dt = D[id_der * p_Nq + k];
@@ -279,13 +280,15 @@ if (bcType == p_bcTypeV || bcType == p_bcTypeINT) {
 
     const dfloat D21 = D[ind_w * p_Nq + list_ind_unk[f]]; // weight of the boundary node in the normal derivative evaluated at the node where omega is imposed (multiplies the unknown): D(1,0) or D(0,0)
 
-    double jac[3][3] = {{rx, ry, rz}, {sx, sy, sz}, {tx, ty, tz}};   
-    M21 = ( t1y * jac[0 + off][2] - t1z * jac[0 + off][1]) * D21;
-    M22 = (-t1x * jac[0 + off][2] + t1z * jac[0 + off][0]) * D21;
-    M23 = ( t1x * jac[0 + off][1] - t1y * jac[0 + off][0]) * D21;
-    M31 = ( t2y * jac[0 + off][2] - t2z * jac[0 + off][1]) * D21;
-    M32 = (-t2x * jac[0 + off][2] + t2z * jac[0 + off][0]) * D21;
-    M33 = ( t2x * jac[0 + off][1] - t2y * jac[0 + off][0]) * D21;  
+    const dfloat jac0 = (off == 0) ? rx : ((off == 1) ? sx : tx); // row 'off' of the jacobian (r, s or t derivative)
+    const dfloat jac1 = (off == 0) ? ry : ((off == 1) ? sy : ty);
+    const dfloat jac2 = (off == 0) ? rz : ((off == 1) ? sz : tz);   
+    M21 = ( t1y * jac2 - t1z * jac1) * D21;
+    M22 = (-t1x * jac2 + t1z * jac0) * D21;
+    M23 = ( t1x * jac1 - t1y * jac0) * D21;
+    M31 = ( t2y * jac2 - t2z * jac1) * D21;
+    M32 = (-t2x * jac2 + t2z * jac0) * D21;
+    M33 = ( t2x * jac1 - t2y * jac0) * D21;  
 
     //Solution computed as U = M^(-1) • B
     const dfloat denom   =  M11*M22*M33 - M11*M23*M32 - M12*M21*M33 + M12*M23*M31+ M13*M21*M32 - M13*M22*M31; 
@@ -312,44 +315,44 @@ if (bcType == p_bcTypeV || bcType == p_bcTypeINT) {
     dfloat b1,b2,b3; // components of b
 
     if (fabs(nx) > min_vector_comp) {
-        a11 = nz * jac[0 + off][0] - nx * jac[0 + off][2] - (ny / nx) * (ny * jac[0 + off][2] - nz * jac[0 + off][1]);
-        a12 = nx * jac[0 + off][1] - ny * jac[0 + off][0] - (nz / nx) * (ny * jac[0 + off][2] - nz * jac[0 + off][1]);
+        a11 = nz * jac0 - nx * jac2 - (ny / nx) * (ny * jac2 - nz * jac1);
+        a12 = nx * jac1 - ny * jac0 - (nz / nx) * (ny * jac2 - nz * jac1);
 
-        a21 = t1z * jac[0 + off][0] - t1x * jac[0 + off][2] - (ny / nx) * (t1y * jac[0 + off][2] - t1z * jac[0 + off][1]);
-        a22 = t1x * jac[0 + off][1] - t1y * jac[0 + off][0] - (nz / nx) * (t1y * jac[0 + off][2] - t1z * jac[0 + off][1]);
+        a21 = t1z * jac0 - t1x * jac2 - (ny / nx) * (t1y * jac2 - t1z * jac1);
+        a22 = t1x * jac1 - t1y * jac0 - (nz / nx) * (t1y * jac2 - t1z * jac1);
 
-        a31 = t2z * jac[0 + off][0] - t2x * jac[0 + off][2] - (ny / nx) * (t2y * jac[0 + off][2] - t2z * jac[0 + off][1]);
-        a32 = t2x * jac[0 + off][1] - t2y * jac[0 + off][0] - (nz / nx) * (t2y * jac[0 + off][2] - t2z * jac[0 + off][1]);
+        a31 = t2z * jac0 - t2x * jac2 - (ny / nx) * (t2y * jac2 - t2z * jac1);
+        a32 = t2x * jac1 - t2y * jac0 - (nz / nx) * (t2y * jac2 - t2z * jac1);
 
-        b1 = rhs_n / D21 - (ny * jac[0 + off][2] - nz * jac[0 + off][1]) * un_vpm / nx;
-        b2 = rhs_t / D21 - (t1y * jac[0 + off][2] - t1z * jac[0 + off][1]) * un_vpm / nx;
-        b3 = rhs_b / D21 - (t2y * jac[0 + off][2] - t2z * jac[0 + off][1]) * un_vpm / nx;
+        b1 = rhs_n / D21 - (ny * jac2 - nz * jac1) * un_vpm / nx;
+        b2 = rhs_t / D21 - (t1y * jac2 - t1z * jac1) * un_vpm / nx;
+        b3 = rhs_b / D21 - (t2y * jac2 - t2z * jac1) * un_vpm / nx;
     } else if (fabs(ny) > min_vector_comp) {
-        a11 = ny * jac[0 + off][2] - nz * jac[0 + off][1] - (nx / ny) * (nz * jac[0 + off][0] - nx * jac[0 + off][2]);
-        a12 = nx * jac[0 + off][1] - ny * jac[0 + off][0] - (nz / ny) * (nz * jac[0 + off][0] - nx * jac[0 + off][2]);
+        a11 = ny * jac2 - nz * jac1 - (nx / ny) * (nz * jac0 - nx * jac2);
+        a12 = nx * jac1 - ny * jac0 - (nz / ny) * (nz * jac0 - nx * jac2);
 
-        a21 = t1y * jac[0 + off][2] - t1z * jac[0 + off][1] - (nx / ny) * (t1z * jac[0 + off][0] - t1x * jac[0 + off][2]);
-        a22 = t1x * jac[0 + off][1] - t1y * jac[0 + off][0] - (nz / ny) * (t1z * jac[0 + off][0] - t1x * jac[0 + off][2]);
+        a21 = t1y * jac2 - t1z * jac1 - (nx / ny) * (t1z * jac0 - t1x * jac2);
+        a22 = t1x * jac1 - t1y * jac0 - (nz / ny) * (t1z * jac0 - t1x * jac2);
 
-        a31 = t2y * jac[0 + off][2] - t2z * jac[0 + off][1] - (nx / ny) * (t2z * jac[0 + off][0] - t2x * jac[0 + off][2]);
-        a32 = t2x * jac[0 + off][1] - t2y * jac[0 + off][0] - (nz / ny) * (t2z * jac[0 + off][0] - t2x * jac[0 + off][2]);
+        a31 = t2y * jac2 - t2z * jac1 - (nx / ny) * (t2z * jac0 - t2x * jac2);
+        a32 = t2x * jac1 - t2y * jac0 - (nz / ny) * (t2z * jac0 - t2x * jac2);
 
-        b1 = rhs_n / D21 - (nz * jac[0 + off][0] - nx * jac[0 + off][2]) * un_vpm / ny;
-        b2 = rhs_t / D21 - (t1z * jac[0 + off][0] - t1x * jac[0 + off][2]) * un_vpm / ny;
-        b3 = rhs_b / D21 - (t2z * jac[0 + off][0] - t2x * jac[0 + off][2]) * un_vpm / ny;
+        b1 = rhs_n / D21 - (nz * jac0 - nx * jac2) * un_vpm / ny;
+        b2 = rhs_t / D21 - (t1z * jac0 - t1x * jac2) * un_vpm / ny;
+        b3 = rhs_b / D21 - (t2z * jac0 - t2x * jac2) * un_vpm / ny;
     } else {
-        a11 = ny * jac[0 + off][2] - nz * jac[0 + off][1] - (nx / nz) * (nx * jac[0 + off][1] - ny * jac[0 + off][0]);
-        a12 = nz * jac[0 + off][0] - nx * jac[0 + off][2] - (ny / nz) * (nx * jac[0 + off][1] - ny * jac[0 + off][0]);
+        a11 = ny * jac2 - nz * jac1 - (nx / nz) * (nx * jac1 - ny * jac0);
+        a12 = nz * jac0 - nx * jac2 - (ny / nz) * (nx * jac1 - ny * jac0);
 
-        a21 = t1y * jac[0 + off][2] - t1z * jac[0 + off][1] - (nx / nz) * (t1x * jac[0 + off][1] - t1y * jac[0 + off][0]);
-        a22 = t1z * jac[0 + off][0] - t1x * jac[0 + off][2] - (ny / nz) * (t1x * jac[0 + off][1] - t1y * jac[0 + off][0]);
+        a21 = t1y * jac2 - t1z * jac1 - (nx / nz) * (t1x * jac1 - t1y * jac0);
+        a22 = t1z * jac0 - t1x * jac2 - (ny / nz) * (t1x * jac1 - t1y * jac0);
 
-        a31 = t2y * jac[0 + off][2] - t2z * jac[0 + off][1] - (nx / nz) * (t2x * jac[0 + off][1] - t2y * jac[0 + off][0]);
-        a32 = t2z * jac[0 + off][0] - t2x * jac[0 + off][2] - (ny / nz) * (t2x * jac[0 + off][1] - t2y * jac[0 + off][0]);
+        a31 = t2y * jac2 - t2z * jac1 - (nx / nz) * (t2x * jac1 - t2y * jac0);
+        a32 = t2z * jac0 - t2x * jac2 - (ny / nz) * (t2x * jac1 - t2y * jac0);
 
-        b1 = rhs_n / D21 - (nx * jac[0 + off][1] - ny * jac[0 + off][0]) * un_vpm / nz;
-        b2 = rhs_t / D21 - (t1x * jac[0 + off][1] - t1y * jac[0 + off][0]) * un_vpm / nz;
-        b3 = rhs_b / D21 - (t2x * jac[0 + off][1] - t2y * jac[0 + off][0]) * un_vpm / nz;
+        b1 = rhs_n / D21 - (nx * jac1 - ny * jac0) * un_vpm / nz;
+        b2 = rhs_t / D21 - (t1x * jac1 - t1y * jac0) * un_vpm / nz;
+        b3 = rhs_b / D21 - (t2x * jac1 - t2y * jac0) * un_vpm / nz;
     }
     // Compute x_LS = (A^T A)^(-1) A^T b
     const dfloat A = a11 * a11 + a21 * a21 + a31 * a31;
@@ -379,7 +382,7 @@ if (bcType == p_bcTypeV || bcType == p_bcTypeINT) {
 
     //--------------------------------------------------------------------------------------------------------//
     //------------------------------------- Finally imposing the value --------------------------------------//
-    if (pre_simulation && (tstep != pre_sim_expected_last_step)) { // presimulation where we sue classic dirichlet conditions from VPM //&& tstep < 20
+    if (classic_dirichlet) { // classic Dirichlet condition from the VPM velocity (pre-simulation windows)
         // Re-read this boundary node's own coupling index. The id_coupling declared above
         // is coupling_vmap[idM_dec] for the vorticity lookup, idM_dec being the node one
         // point INSIDE the domain wherever un_vpm <= 0, so reading coupling_data1 through it here

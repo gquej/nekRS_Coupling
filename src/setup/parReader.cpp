@@ -2405,7 +2405,8 @@ void cleanupStaleKeys(const int rank, setupAide &options, inipp::Ini *par)
   }
 }
 
-void parRead(inipp::Ini *par, const std::string &_setupFile, MPI_Comm comm, setupAide &options)
+void parRead(inipp::Ini *par, const std::string &_setupFile, MPI_Comm comm, setupAide &options,
+             const std::vector<std::pair<std::string, std::string>> &overrides)
 {
   int rank;
   MPI_Comm_rank(comm, &rank);
@@ -2443,6 +2444,21 @@ void parRead(inipp::Ini *par, const std::string &_setupFile, MPI_Comm comm, setu
   par->parse(is);
   for (auto &error : par->errors) {
     append_error(error);
+  }
+
+  // overrides given by the caller of nekrs::setup (a host code choosing e.g. the restart file):
+  // "section.key" -> value, stored as the parser stores them (lower-case section and key, raw value)
+  for (const auto &o : overrides) {
+    const auto dot = o.first.find('.');
+    nrsCheck(dot == std::string::npos, MPI_COMM_SELF, EXIT_FAILURE,
+             "par override '%s' is not of the form section.key\n", o.first.c_str());
+    std::string sec = o.first.substr(0, dot);
+    std::string key = o.first.substr(dot + 1);
+    std::transform(sec.begin(), sec.end(), sec.begin(), ::tolower);
+    std::transform(key.begin(), key.end(), key.begin(), ::tolower);
+    par->sections[sec][key] = o.second;
+    if (rank == 0)
+      printf("par override: [%s] %s = %s\n", sec.c_str(), key.c_str(), o.second.c_str());
   }
 
   par->interpolate();

@@ -181,9 +181,13 @@ set_external_flags("C")
 set_external_flags("CXX")
 set_external_flags("Fortran")
 
-set(BSYMBOLIC_FLAG "LINKER:-Bsymbolic LINKER:-Bsymbolic-functions")
-check_linker_flag(C ${BSYMBOLIC_FLAG} Allowed_LD_Flag_BSYMBOLIC)
-if(NOT Allowed_LD_Flag_BSYMBOLIC OR APPLE)
+# The Nek5000 interface library is dlopen'ed: bind its own symbols first, so that a library
+# of the process exporting the same Fortran names (ScaLAPACK, Cray LibSci: icopy_, ...)
+# cannot shadow them. The flags go to the Nek5000 makefile, hence the -Wl, form.
+check_linker_flag(C "LINKER:-Bsymbolic,-Bsymbolic-functions" Allowed_LD_Flag_BSYMBOLIC)
+if(Allowed_LD_Flag_BSYMBOLIC AND NOT APPLE)
+  set(BSYMBOLIC_FLAG "-Wl,-Bsymbolic -Wl,-Bsymbolic-functions")
+else()
   set(BSYMBOLIC_FLAG "")
 endif()
 
@@ -273,84 +277,6 @@ include(config/nek5000.cmake)
 # nrs
 include(config/nrs.cmake)
 
-#preCICE
-
-# # Specify include directory for preCICE
-# include_directories(SYSTEM /soft/precice/include)
-
-# # Link preCICE library
-# link_directories(/soft/precice/lib)
-
-# # Set RPATH for runtime linking
-# set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-rpath,/soft/precice/lib")
-
-# # Link against preCICE
-# #set(PRECICE_LIBS -lprecice)
-
-# # Add libraries to targets
-
-# find_library(PRECICE_LIBRARY NAMES precice PATHS /soft/precice/lib)
-
-# if(NOT PRECICE_LIBRARY)
-#   message(FATAL_ERROR "preCICE library not found in /soft/precice/lib")
-# endif()
-
-# target_link_libraries(nekrs-lib PUBLIC ${PRECICE_LIBRARY})
-# preCICE and PETSc prefixes come from the environment variables PRECICE_DIR and
-# PETSC_DIR (set by env.sh in Local_Coupling and Lucia_Coupling), and fall back to the
-# Docker image's /soft/precice and /soft/petsc when those are not set, so the same file
-# builds in Docker, on macOS and on Lucia. PRECICE_LIB can override the library dir
-# because Spack installs preCICE into lib64 while most other prefixes use lib; PETSc is
-# looked up in lib and lib64 with any library extension (.so on Linux, .dylib on macOS).
-if(DEFINED ENV{PRECICE_DIR})
-  set(NEKRS_PRECICE_DIR "$ENV{PRECICE_DIR}")
-else()
-  set(NEKRS_PRECICE_DIR "/soft/precice")
-endif()
-if(DEFINED ENV{PETSC_DIR})
-  set(NEKRS_PETSC_DIR "$ENV{PETSC_DIR}")
-else()
-  set(NEKRS_PETSC_DIR "/soft/petsc")
-endif()
-message(STATUS "nekRS coupling: preCICE from ${NEKRS_PRECICE_DIR}, PETSc from ${NEKRS_PETSC_DIR}")
-
-if(DEFINED ENV{PRECICE_LIB})
-  set(NEKRS_PRECICE_LIBDIR "$ENV{PRECICE_LIB}")
-elseif(EXISTS "${NEKRS_PRECICE_DIR}/lib64/cmake/precice")
-  set(NEKRS_PRECICE_LIBDIR "${NEKRS_PRECICE_DIR}/lib64")
-else()
-  set(NEKRS_PRECICE_LIBDIR "${NEKRS_PRECICE_DIR}/lib")
-endif()
-
-set(precice_DIR "${NEKRS_PRECICE_LIBDIR}/cmake/precice")
-find_package(precice REQUIRED CONFIG)
-
-target_link_libraries(nekrs-lib PUBLIC precice::precice)
-target_include_directories(nekrs-lib PUBLIC ${NEKRS_PRECICE_DIR}/include)
-
-# Coupling backend switch (compile time): with -DNEKRS_COUPLING_CPL=ON the coupling goes through the
-# in-house library cpl (source tree given by -DCPL_DIR=<...>/precice_rewrite/cpl, built here with
-# nekRS's compiler) instead of preCICE. preCICE stays linked (coupling.hpp); OFF changes nothing.
-option(NEKRS_COUPLING_CPL "Couple through the in-house cpl library instead of preCICE" OFF)
-if(NEKRS_COUPLING_CPL)
-  if(NOT CPL_DIR)
-    message(FATAL_ERROR "NEKRS_COUPLING_CPL=ON needs -DCPL_DIR=<path to precice_rewrite/cpl>")
-  endif()
-  add_subdirectory(${CPL_DIR} ${CMAKE_BINARY_DIR}/cpl EXCLUDE_FROM_ALL)
-  set_target_properties(cpl PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  target_link_libraries(nekrs-lib PRIVATE cpl)
-  target_compile_definitions(nekrs-lib PUBLIC NEKRS_COUPLING_CPL)
-  message(STATUS "nekRS coupling backend: cpl from ${CPL_DIR}")
-else()
-  message(STATUS "nekRS coupling backend: preCICE")
-endif()
-
-find_library(NEKRS_PETSC_LIBRARY NAMES petsc
-             PATHS "${NEKRS_PETSC_DIR}/lib" "${NEKRS_PETSC_DIR}/lib64" NO_DEFAULT_PATH)
-if(NOT NEKRS_PETSC_LIBRARY)
-  message(FATAL_ERROR "libpetsc not found under ${NEKRS_PETSC_DIR} (set PETSC_DIR)")
-endif()
-target_link_libraries(nekrs-lib PUBLIC ${NEKRS_PETSC_LIBRARY})
 
 
 # Link dependencies 

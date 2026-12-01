@@ -169,12 +169,10 @@ void applyDirichletVelocity(nrs_t *nrs, double time, occa::memory& o_U,occa::mem
                                      mesh->o_D, 
                                      o_Ue, 
                                      nrs->o_coupling_vmap,
-                                     nrs->o_coupling_bbox,
                                      nrs->tstep,
                                      sbuf[0], //total NW outer area
                                      sbuf[1],
-                                     nrs->coupling_pre_simulation, 
-                                     nrs->coupling_pre_sim_expected_last_step); // total NW outer flux
+                                     nrs->coupling_classic_dirichlet);
     };
 
     // Mixed-BC nodes shared by several elements ([CASEDATA] cornerRule, read once). Each element
@@ -188,8 +186,8 @@ void applyDirichletVelocity(nrs_t *nrs, double time, occa::memory& o_U,occa::mem
     //      velocity-data noise 2-4x at element edges.
     // Inside an element the last face still wins with either rule. Rule 3 costs +0.9% per step and
     // gives ~95% of the gain of a fully assembled least-squares closure (BC_stability/studies/
-    // corners, C4/C5). The classic-Dirichlet pre-simulation steps keep rule 0: their values are the
-    // VPM data, the same for every copy.
+    // corners, C4/C5). The classic-Dirichlet steps (pre-simulation windows) keep rule 0: their
+    // values are the VPM data, the same for every copy.
     static int cornerRule = -1;
     if (cornerRule < 0) {
       cornerRule = 3;
@@ -200,8 +198,7 @@ void applyDirichletVelocity(nrs_t *nrs, double time, occa::memory& o_U,occa::mem
       if (platform->comm.mpiRank == 0)
         printf("mixed BC: cornerRule = %d\n", cornerRule);
     }
-    const bool averageCopies = cornerRule == 3 &&
-        !(nrs->coupling_pre_simulation && nrs->tstep != nrs->coupling_pre_sim_expected_last_step);
+    const bool averageCopies = cornerRule == 3 && !nrs->coupling_classic_dirichlet;
     if (averageCopies) {
       static occa::memory o_Usol, o_cnt, o_ones;
       static occa::kernel writeKernel;
