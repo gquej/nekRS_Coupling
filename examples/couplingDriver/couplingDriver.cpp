@@ -21,6 +21,7 @@
 //   --restart-file F --restart-time t --restart-offset o   (restart through parOverrides)
 //   --load-un 0|1 (1 on a restart)             --backend B ("")
 //   --par section.key=value  (any number: more parOverrides)
+//   --last-flag 0|1 (1): pass last = true to the run's final window (0: as a host stopped on wall time)
 #include <mpi.h>
 #include <algorithm>
 #include <array>
@@ -151,6 +152,7 @@ int main(int argc, char **argv)
   const std::string restartOffset = opt(argc, argv, "--restart-offset", "0");
   const bool wantLoadUn = std::atoi(opt(argc, argv, "--load-un", "1").c_str()) != 0;
   const std::string backend = opt(argc, argv, "--backend", "");
+  const bool lastFlag = std::atoi(opt(argc, argv, "--last-flag", "1").c_str()) != 0;
   double uinf[3] = {0.2, 0, 0};
   std::sscanf(opt(argc, argv, "--uinf", "0.2,0,0").c_str(), "%lf,%lf,%lf", &uinf[0], &uinf[1], &uinf[2]);
   std::sscanf(opt(argc, argv, "--zper", "0,1").c_str(), "%lf,%lf", &zper[0], &zper[1]);
@@ -304,7 +306,7 @@ int main(int argc, char **argv)
         frozenData();
       cpl::setClassicDirichlet(w - firstWindow < dirWindows); // pre-simulation windows, then the mixed condition
       cpl::setWindowData({U.data(), U.size()});
-      cpl::runWindow(t, dtw, w == firstWindow + nWindows - 1, {uNeed.data(), uNeed.size()});
+      cpl::runWindow(t, dtw, lastFlag && w == firstWindow + nWindows - 1, {uNeed.data(), uNeed.size()});
       t += dtw;
 
       double F[3], Fp[3], Fv[3];

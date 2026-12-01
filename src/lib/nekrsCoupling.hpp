@@ -72,7 +72,7 @@ void setup(MPI_Comm comm,
 // the part of setup() after nekrs::setup(), for a caller that ran nekrs::setup() itself (bin/nekrs)
 void init();
 
-void finalize(); // nek finalize; does not finalize MPI
+void finalize(); // nek finalize (prints run-time statistics if the last step did not); does not finalize MPI
 
 // ---- geometry (rank-local, valid after setup) ---------------------------------------------------
 // boundary points: mixed-BC faces (EToB = 3) + their second GLL layer, per-rank dedup, periodic

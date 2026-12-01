@@ -44,6 +44,8 @@ struct state_t {
   double elapsedTime = 0, elapsedStepSum = 0;
   double tSolveStepMin = std::numeric_limits<double>::max();
   double tSolveStepMax = std::numeric_limits<double>::min();
+  int stepsRun = 0;  // sub-steps run by this process
+  int statStep = -1; // step of the last run-time statistics print
 
   // point location
   pointInterpolation_t *finder = nullptr; // candidates (and element boxes); freed by setNeeded
@@ -389,6 +391,12 @@ void init()
 void finalize()
 {
   requireReady("finalize");
+  // run-time statistics at the end of the run, as bin/nekrs prints them at its last step; not again if
+  // this step already printed them (last window), not if no step ran. Collective on nek's communicator.
+  if (nekrs::runTimeStatFreq() && s.stepsRun > 0 && s.statStep != s.tStep) {
+    nekrs::printRuntimeStatistics(s.tStep);
+    fflush(stdout);
+  }
   free(nrs->coupling_vmap);
   nrs->o_coupling_data1.free();
   nrs->o_coupling_data2.free();
@@ -718,8 +726,12 @@ bool substep()
   }
 
   if (nekrs::runTimeStatFreq()) {
-    if (tStep % nekrs::runTimeStatFreq() == 0 || (s.last && windowEnd)) nekrs::printRuntimeStatistics(tStep);
+    if (tStep % nekrs::runTimeStatFreq() == 0 || (s.last && windowEnd)) {
+      nekrs::printRuntimeStatistics(tStep);
+      s.statStep = tStep;
+    }
   }
+  ++s.stepsRun;
 
   if (tStep % 100 == 0) fflush(stdout);
 
