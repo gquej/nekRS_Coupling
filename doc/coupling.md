@@ -14,7 +14,10 @@ in MURPHY (`doc/coupling/index.md` of its `coupling-nim` branch).
 - The working directory is the nek case folder (`.par`, `.re2`, `.cache`, outputs); nek never calls `chdir`.
 - The case is pre-built: `nekrs --setup <case> --build-only <n>` in that folder; nek never compiles inside the host.
 - Errors abort with `MPI_Abort(MPI_COMM_WORLD)`, also the Nek5000 Fortran ones.
-- Buffers are (pointer, size, location); only host buffers are accepted for now.
+- Buffers are (pointer, size, location). `Host`: host memory. `Device`: memory of the device nek runs on (a CUDA/HIP
+  pointer; on a CPU backend a host pointer), used in place (wrapped, copied device to device), never staged through the
+  host. A buffer nek reads must be ready when the call starts (the host has synchronised its own stream); a buffer nek
+  writes is complete when the call returns; nek keeps no pointer to either.
 - The header needs only MPI and the standard library, no nek header and no compile definition.
 
 ## 2. Call order
@@ -73,6 +76,13 @@ caller that ran it itself (`bin/nekrs`). `finalize()` does not finalize MPI.
   boundary data U^n + τ (U^{n+1} − U^n) at the end of the sub-step (U^{n+1} for the closing one), solve, mixed-BC
   correction, forces, info; returns true when it closed the window. `endWindow(u)`: nek's velocity at the needed
   points, then U^n ← U^{n+1}. `runWindow(tn, dtw, last, u)` does the three.
+- Where the data live: U^n and U^{n+1} are device arrays (6 per boundary point); `setInitialData` / `setWindowData`
+  copy into them (a `Host` buffer is uploaded once per window); the blend of each sub-step is one kernel
+  (`kernels/nrs/couplingBlend.okl`) writing the mixed-BC arrays; `evalNeeded` / `endWindow` reorder the interpolated
+  velocity (component-major) into a `Device` buffer with `kernels/nrs/couplingReorder.okl` (a `Host` buffer gets a copy
+  and a host loop). `loadUn`, `checkpoint` and the debug dump read the device arrays back (rare). Both kernels are
+  registered with the nrs kernels (`src/core/registerNrsKernels.cpp`), so `--build-only` puts them in the case cache:
+  a case built before them must be built again.
 
 **State.** `time()` (the restart file's time after a restart setup), `tStep()`, `forces(F, Fp, Fv)` (force of the fluid
 on the walls: total, pressure, viscous; false if no wall or `computeForces = 0`), `checkpoint()` (the restart file
@@ -117,4 +127,6 @@ sub-step, per rank (`nek_recv.<window>.<substep>.<rank>.bin`), in the format MUR
 - `src/main.cpp`: the nek-alone loop over the same API.
 - `kernels/nrs/velocityMixedBCHex3D.okl`: one `classic_dirichlet` flag replaces the pre-simulation arguments; the
   kernel translates with OCCA's CUDA backend.
+- `kernels/nrs/couplingBlend.okl`, `couplingReorder.okl` (branch `coupling-nim-gpu`): the blend of U^n / U^{n+1} and
+  the reorder of the interpolated velocity on the device, registered in `src/core/registerNrsKernels.cpp`.
 - Nek5000 `nek_die`: `MPI_Abort` on a non-zero error code.

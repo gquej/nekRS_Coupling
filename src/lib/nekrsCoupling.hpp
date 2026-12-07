@@ -12,7 +12,10 @@
 //   rank-local data (num*/boundaryPoints/wallPoints/time/tStep/forces) are the exception.
 // - Working directory = the nek case folder (par, re2, .cache, outputs); nek never calls chdir.
 // - Errors abort with MPI_Abort(MPI_COMM_WORLD) (nrsCheck), also the Nek5000 Fortran ones.
-// - Buffers are (pointer, size, location); only host buffers are accepted for now.
+// - Buffers are (pointer, size, location). Host: host memory. Device: memory of the device nek runs on
+//   (a CUDA/HIP pointer; on a CPU backend a host pointer), used in place, never staged through the host.
+//   A buffer read by nek must be ready when the call starts (the caller has synchronised its own
+//   stream); a buffer written by nek is complete when the call returns; nek keeps no pointer to it.
 //
 // Call order, fresh start:
 //   setup -> [boundaryPoints, wallPoints, elementBoxes, findCandidates ..., setNeeded]
@@ -36,7 +39,7 @@ namespace coupling
 
 enum class Location { Host, Device };
 
-// a buffer of doubles in the caller's memory
+// a buffer of doubles in the caller's memory (host or device, see the rules above)
 struct Buf {
   double *ptr = nullptr;
   std::size_t size = 0; // number of doubles

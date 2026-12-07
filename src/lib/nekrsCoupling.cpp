@@ -1,7 +1,8 @@
 // nekRS as a coupling library (API: nekrsCoupling.hpp). Sources of the pieces:
 // - coupling point building, device arrays: couplingSetup() of 49aa3d95 (src/lib/nekrs.cpp);
 // - findpts on candidate / needed points, the isFound rule, the U^n -> U^{n+1} blend, the velocity
-//   evaluation: the cplState_t adapter of 49aa3d95;
+//   evaluation: the cplState_t adapter of 49aa3d95 (blend and reorder now OKL kernels, couplingBlend.okl and
+//   couplingReorder.okl, so that U^n, U^{n+1} and a device buffer of the host never pass through the host);
 // - the sub-step: the body of the coupled time loop of 49aa3d95's src/main.cpp.
 // No transport in here: the host code owns the exchange.
 
@@ -26,9 +27,9 @@ struct state_t {
   bool ready = false;
 
   std::vector<double> points, wall; // boundary points and wall points, 3 each
-  std::vector<double> data1, data2; // host copies of o_coupling_data1/2 (u, omega), 3 per boundary point
-  std::vector<double> Un, Unp1;     // the host's (u, omega) at t_n and t_{n+1}, 6 per boundary point
+  occa::memory o_Un, o_Unp1;        // the host's (u, omega) at t_n and t_{n+1}, 6 per boundary point, on the device
   bool haveUn = false, haveUnp1 = false;
+  occa::kernel blendKernel, reorderKernel; // couplingBlend.okl, couplingReorder.okl
 
   // the open window
   double tn = 0, dtw = 0, elapsed = 0;
@@ -65,10 +66,28 @@ void requireReady(const char *who)
   nrsCheck(!s.ready, MPI_COMM_SELF, EXIT_FAILURE, "%s called before nekrs::coupling::setup/init\n", who);
 }
 
-void requireHost(nekrs::coupling::Location loc, const char *who)
+// the host's buffer -> dst (n doubles): a host buffer is uploaded, a device one (a pointer of the device nek runs
+// on) is wrapped and copied device to device. Done when this returns: the host may reuse its buffer.
+void copyIn(occa::memory &dst, const nekrs::coupling::CBuf &b)
 {
-  nrsCheck(loc != nekrs::coupling::Location::Host, MPI_COMM_SELF, EXIT_FAILURE,
-           "%s: device buffers are not supported yet\n", who);
+  if (b.size == 0) return;
+  if (b.loc == nekrs::coupling::Location::Host) {
+    dst.copyFrom(b.ptr, b.size * sizeof(double));
+  }
+  else {
+    occa::memory o_b = platform->device.occaDevice().wrapMemory<double>(b.ptr, b.size);
+    dst.copyFrom(o_b, b.size * sizeof(double));
+    o_b.free(); // the wrapper only: the memory is the host's
+  }
+  platform->device.finish();
+}
+
+// a host copy of a device array of n doubles (rare: checkpoint, debug dump)
+std::vector<double> readBack(const occa::memory &o, const size_t n)
+{
+  std::vector<double> h(n);
+  if (n > 0) o.copyTo(h.data(), n * sizeof(double));
+  return h;
 }
 
 // the found rule of the coupling: not CODE_NOT_FOUND, and a CODE_BORDER hit only if it lies on the
@@ -200,13 +219,16 @@ void buildPoints(const bool *periodic_dir, const double *periodic_bounds)
 
   s.points.assign(vertices_temp.begin(), vertices_temp.begin() + 3 * (size_t)unique_count);
   s.wall.assign(interior_vertices_temp.begin(), interior_vertices_temp.begin() + 3 * (size_t)interior_total_count);
-  s.data1.assign(3 * (size_t)unique_count, 0.0);
-  s.data2.assign(3 * (size_t)unique_count, 0.0);
-  s.Un.assign(6 * (size_t)unique_count, 0.0);
-  s.Unp1.assign(6 * (size_t)unique_count, 0.0);
 
-  nrs->o_coupling_data1 = platform->device.malloc(sizeof(double) * unique_count * 3, s.data1.data());
-  nrs->o_coupling_data2 = platform->device.malloc(sizeof(double) * unique_count * 3, s.data2.data());
+  // zero at the start (malloc with a host source); at least one entry, as o_fields1D
+  const size_t nalloc = std::max(unique_count, 1);
+  {
+    const std::vector<double> zeros(6 * nalloc, 0.0);
+    nrs->o_coupling_data1 = platform->device.malloc(sizeof(double) * nalloc * 3, zeros.data());
+    nrs->o_coupling_data2 = platform->device.malloc(sizeof(double) * nalloc * 3, zeros.data());
+    s.o_Un = platform->device.malloc(sizeof(double) * nalloc * 6, zeros.data());
+    s.o_Unp1 = platform->device.malloc(sizeof(double) * nalloc * 6, zeros.data());
+  }
   nrs->o_coupling_mapping = platform->device.malloc(sizeof(int) * boundary_points_counter, mapping.data());
   nrs->o_coupling_vmap = platform->device.malloc(mesh->Nelements * mesh->Np * sizeof(dlong), nrs->coupling_vmap);
 
@@ -226,20 +248,12 @@ void buildPoints(const bool *periodic_dir, const double *periodic_bounds)
 }
 
 // boundary data of the sub-step about to run: d = U^n + tau (U^{n+1} - U^n), or U^{n+1} itself when
-// the sub-step closes the window. Host loop, then one copy to the device.
+// the sub-step closes the window. One kernel on the device (couplingBlend.okl), nothing on the host.
 void blend(const double tau, const bool closes)
 {
-  const size_t np = s.points.size() / 3;
-  for (size_t i = 0; i < np; i++) {
-    for (int d = 0; d < 3; d++) {
-      const double u0 = s.Un[6 * i + d], u1 = s.Unp1[6 * i + d];
-      const double w0 = s.Un[6 * i + 3 + d], w1 = s.Unp1[6 * i + 3 + d];
-      s.data1[3 * i + d] = closes ? u1 : u0 + tau * (u1 - u0);
-      s.data2[3 * i + d] = closes ? w1 : w0 + tau * (w1 - w0);
-    }
-  }
-  nrs->o_coupling_data1.copyFrom(s.data1.data());
-  nrs->o_coupling_data2.copyFrom(s.data2.data());
+  const dlong np = (dlong)(s.points.size() / 3);
+  if (np > 0)
+    s.blendKernel(np, (dfloat)tau, closes ? 1 : 0, s.o_Un, s.o_Unp1, nrs->o_coupling_data1, nrs->o_coupling_data2);
 }
 
 // Opt-in debug dump, for comparing two runs: with the environment variable COUPLING_DEBUG_DUMP_DIR
@@ -254,6 +268,8 @@ void debugDump(int window, int substep)
   if (window > ((nmax != nullptr) ? std::atoi(nmax) : 3)) return;
   mesh_t *mesh = nrs->meshV;
   const size_t n = s.points.size() / 3;
+  const std::vector<double> data1 = readBack(nrs->o_coupling_data1, 3 * n);
+  const std::vector<double> data2 = readBack(nrs->o_coupling_data2, 3 * n);
   const std::string fname = std::string(dir) + "/nek_recv." + std::to_string(window) + "." + std::to_string(substep) + "." +
                             std::to_string(platform->comm.mpiRank) + ".bin";
   FILE *out = fopen(fname.c_str(), "wb");
@@ -263,8 +279,8 @@ void debugDump(int window, int substep)
     const dlong j = nrs->coupling_vmap[id];
     if (j < 0 || seen[j]) continue;
     seen[j] = 1;
-    const double rec[9] = {mesh->x[id], mesh->y[id], mesh->z[id], s.data1[3 * j], s.data1[3 * j + 1], s.data1[3 * j + 2],
-                           s.data2[3 * j], s.data2[3 * j + 1], s.data2[3 * j + 2]};
+    const double rec[9] = {mesh->x[id], mesh->y[id], mesh->z[id], data1[3 * j], data1[3 * j + 1], data1[3 * j + 2],
+                           data2[3 * j], data2[3 * j + 1], data2[3 * j + 2]};
     fwrite(rec, sizeof(double), 9, out);
   }
   fclose(out);
@@ -364,6 +380,9 @@ void init()
   }
 
   nrs->coupling_classic_dirichlet = false;
+  // built by --build-only with the other nrs kernels (registerNrsKernels.cpp)
+  s.blendKernel = platform->kernels.get("nrs-couplingBlend");
+  s.reorderKernel = platform->kernels.get("nrs-couplingReorder");
   buildPoints(periodic_dir, periodic_bounds);
 
   {
@@ -400,6 +419,8 @@ void finalize()
   free(nrs->coupling_vmap);
   nrs->o_coupling_data1.free();
   nrs->o_coupling_data2.free();
+  s.o_Un.free();
+  s.o_Unp1.free();
   nrs->o_coupling_mapping.free();
   nrs->o_coupling_vmap.free();
   delete s.finder;
@@ -503,7 +524,6 @@ std::size_t numNeeded() { return s.nNeeded; }
 void evalNeeded(Buf u)
 {
   requireReady("evalNeeded");
-  requireHost(u.loc, "evalNeeded");
   if (nrs->interpolator == nullptr) { // no needed set (nothing asked)
     nrsCheck(u.size != 0, MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "evalNeeded: no needed points were set");
     return;
@@ -512,7 +532,14 @@ void evalNeeded(Buf u)
   nrsCheck(u.size != 3 * s.nNeeded, MPI_COMM_SELF, EXIT_FAILURE, "evalNeeded: buffer of %zu doubles for %zu points\n",
            u.size, s.nNeeded);
   nrs->interpolator->eval(3, nrs->fieldOffset, nrs->o_U, n, nrs->o_fields1D);
-  if (n > 0) {
+  if (n > 0 && u.loc == Location::Device) {
+    // reordered on the device straight into the host's buffer, done when this returns
+    occa::memory o_u = platform->device.occaDevice().wrapMemory<double>(u.ptr, u.size);
+    s.reorderKernel(n, nrs->o_fields1D, o_u);
+    platform->device.finish();
+    o_u.free(); // the wrapper only
+  }
+  else if (n > 0) {
     std::vector<dfloat> U_eval(3 * (size_t)n);
     nrs->o_fields1D.copyTo(U_eval.data(), 3 * (size_t)n * sizeof(dfloat));
     for (dlong i = 0; i < n; i++) {
@@ -526,12 +553,11 @@ void evalNeeded(Buf u)
 void setInitialData(CBuf U0)
 {
   requireReady("setInitialData");
-  requireHost(U0.loc, "setInitialData");
-  nrsCheck(U0.size != s.Un.size(), MPI_COMM_SELF, EXIT_FAILURE, "setInitialData: %zu doubles given, %zu expected\n",
-           U0.size, s.Un.size());
+  const size_t nd = 6 * (s.points.size() / 3);
+  nrsCheck(U0.size != nd, MPI_COMM_SELF, EXIT_FAILURE, "setInitialData: %zu doubles given, %zu expected\n", U0.size, nd);
   nrsCheck(s.inWindow, MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "setInitialData inside a window");
-  s.Un.assign(U0.ptr, U0.ptr + U0.size);
-  s.Unp1 = s.Un;
+  copyIn(s.o_Un, U0);
+  if (nd > 0) s.o_Unp1.copyFrom(s.o_Un, nd * sizeof(double));
   s.haveUn = true;
   blend(1.0, true); // the device holds U^0 until the first sub-step
 }
@@ -539,11 +565,10 @@ void setInitialData(CBuf U0)
 void setWindowData(CBuf Unp1)
 {
   requireReady("setWindowData");
-  requireHost(Unp1.loc, "setWindowData");
-  nrsCheck(Unp1.size != s.Unp1.size(), MPI_COMM_SELF, EXIT_FAILURE, "setWindowData: %zu doubles given, %zu expected\n",
-           Unp1.size, s.Unp1.size());
+  const size_t nd = 6 * (s.points.size() / 3);
+  nrsCheck(Unp1.size != nd, MPI_COMM_SELF, EXIT_FAILURE, "setWindowData: %zu doubles given, %zu expected\n", Unp1.size, nd);
   nrsCheck(s.inWindow && s.nSub > 0, MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "setWindowData after the first sub-step of a window");
-  s.Unp1.assign(Unp1.ptr, Unp1.ptr + Unp1.size);
+  copyIn(s.o_Unp1, Unp1);
   s.haveUnp1 = true;
 }
 
@@ -612,9 +637,11 @@ bool loadUn()
     }
     return false;
   }
+  std::vector<double> Un(6 * np);
   for (size_t i = 0; i < np; i++)
-    for (int d = 0; d < 6; d++) s.Un[6 * i + d] = rec[9 * i + 3 + d];
-  s.Unp1 = s.Un;
+    for (int d = 0; d < 6; d++) Un[6 * i + d] = rec[9 * i + 3 + d];
+  copyIn(s.o_Un, nekrs::coupling::CBuf{Un.data(), Un.size(), Location::Host});
+  if (np > 0) s.o_Unp1.copyFrom(s.o_Un, 6 * np * sizeof(double));
   s.haveUn = true;
   blend(1.0, true);
   if (rank == 0) printf("coupling: U^n at %lld boundary points loaded from %s (t = %.12g)\n", nglob, fname.c_str(), tFile);
@@ -747,7 +774,7 @@ void endWindow(Buf u)
     printf("coupling: window %d closed at t = %.12g (%d sub-steps)%s%s\n", s.window + 1, s.time, s.nSub,
            nrs->coupling_classic_dirichlet ? " [classic Dirichlet]" : "", s.last ? " (last)" : "");
   evalNeeded(u);
-  s.Un.swap(s.Unp1); // U^n of the next window
+  std::swap(s.o_Un, s.o_Unp1); // U^n of the next window (the handles only)
   s.haveUnp1 = false;
   s.inWindow = false;
   s.closed = false;
@@ -790,10 +817,11 @@ CheckpointInfo checkpoint()
   MPI_Exscan(&nloc, &offset, 1, MPI_LONG_LONG_INT, MPI_SUM, comm);
   if (rank == 0) offset = 0;
   MPI_Allreduce(&nloc, &nglob, 1, MPI_LONG_LONG_INT, MPI_SUM, comm);
+  const std::vector<double> Un = readBack(s.o_Un, 6 * np);
   std::vector<double> rec(9 * np);
   for (size_t i = 0; i < np; i++) {
     for (int d = 0; d < 3; d++) rec[9 * i + d] = s.points[3 * i + d];
-    for (int d = 0; d < 6; d++) rec[9 * i + 3 + d] = s.Un[6 * i + d];
+    for (int d = 0; d < 6; d++) rec[9 * i + 3 + d] = Un[6 * i + d];
   }
   const std::string fname = unFileName(info.file);
   if (rank == 0) std::filesystem::remove(fname);
