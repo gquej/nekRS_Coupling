@@ -192,6 +192,11 @@ void registerNrsKernels(occa::properties kernelInfoBC)
       platform->kernels.add(section + writeName, oklpath + "/nrs/" + writeName + ".okl", mixedBCProps);
     }
 
+    // nekrs::coupling (src/lib/nekrsCoupling.cpp): the blend of the boundary data and the reorder of the
+    // interpolated velocity, built here so that --build-only puts them in the case cache
+    for (const std::string name : {"couplingBlend", "couplingReorder"})
+      platform->kernels.add(section + name, oklpath + "/nrs/" + name + ".okl", platform->kernelInfo);
+
     kernelName = "getBCFlux" + suffix;
     fileName = oklpath + "/nrs/" + kernelName + ".okl";
     platform->kernels.add(section + kernelName, fileName, kernelInfoBC);

@@ -1,0 +1,15 @@
+/*
+   nekrs::coupling (src/lib/nekrsCoupling.cpp): the velocity interpolated at the N needed points, component-major
+   (fld[i + c N], the layout of pointInterpolation_t::eval), into the host code's buffer, 3 per point (u[3 i + c]).
+*/
+
+@kernel void couplingReorder(const dlong N,
+                             @ restrict const dfloat *fld,
+                             @ restrict dfloat *u)
+{
+  for (dlong i = 0; i < N; ++i; @tile(p_blockSize, @outer, @inner)) {
+    u[3 * i + 0] = fld[i + 0 * N];
+    u[3 * i + 1] = fld[i + 1 * N];
+    u[3 * i + 2] = fld[i + 2 * N];
+  }
+}

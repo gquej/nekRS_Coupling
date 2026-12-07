@@ -1,0 +1,26 @@
+/*
+   nekrs::coupling (src/lib/nekrsCoupling.cpp): boundary data of the sub-step about to run, from the host code's
+   (u, omega) at t_n and t_{n+1} (6 per boundary point): data1 = u, data2 = omega (3 per boundary point), each
+   U^n + tau (U^{n+1} - U^n), or U^{n+1} itself when the sub-step closes the window (closes != 0). Same arithmetic
+   as the host loop it replaces.
+*/
+
+@kernel void couplingBlend(const dlong N,
+                           const dfloat tau,
+                           const int closes,
+                           @ restrict const dfloat *Un,
+                           @ restrict const dfloat *Unp1,
+                           @ restrict dfloat *data1,
+                           @ restrict dfloat *data2)
+{
+  for (dlong i = 0; i < N; ++i; @tile(p_blockSize, @outer, @inner)) {
+    for (int d = 0; d < 3; d++) {
+      const dfloat u0 = Un[6 * i + d];
+      const dfloat u1 = Unp1[6 * i + d];
+      const dfloat w0 = Un[6 * i + 3 + d];
+      const dfloat w1 = Unp1[6 * i + 3 + d];
+      data1[3 * i + d] = closes ? u1 : u0 + tau * (u1 - u0);
+      data2[3 * i + d] = closes ? w1 : w0 + tau * (w1 - w0);
+    }
+  }
+}
