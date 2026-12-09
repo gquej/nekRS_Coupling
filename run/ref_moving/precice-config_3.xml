@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<precice-configuration>
+  <log>
+    <sink
+      type="stream"
+      output="stdout"
+      filter="%Severity% > debug and %Rank% = 0"
+      format="preCICE:%ColorizedSeverity% %Message%"
+      enabled="true" />
+  </log>
+
+  <data:vector name="Murphy_u" />
+  <data:vector name="Murphy_w" />
+  <data:vector name="Nek_coord" />
+  <data:vector name="Nek_vel" />
+  <data:vector name="Nek_u" />
+  <data:scalar name="Nek_cum" />
+  <data:vector name="Position" />
+  <data:vector name="Orientation" />
+
+  <mesh name="Nek-Mesh" dimensions="3">
+    <use-data name="Nek_coord" />
+    <use-data name="Nek_vel" />
+  </mesh>
+
+   <mesh name="Murphy-Mesh" dimensions="3">
+    <use-data name="Murphy_u" />
+    <use-data name="Murphy_w" />
+    <use-data name="Nek_u" />
+    <use-data name="Nek_cum" />
+  </mesh>
+
+  <mesh name="Global-Info" dimensions="3">
+    <use-data name="Position" />
+    <use-data name="Orientation" />
+  </mesh>
+
+
+  <participant name="Nek">
+    <provide-mesh name="Nek-Mesh" />
+    <provide-mesh name="Global-Info" />
+    <receive-mesh name="Murphy-Mesh" from="Murphy" api-access="true" />
+    <read-data name="Murphy_u" mesh="Murphy-Mesh" />
+    <read-data name="Murphy_w" mesh="Murphy-Mesh" />
+    <write-data name="Nek_u" mesh="Murphy-Mesh" />
+    <write-data name="Nek_cum" mesh="Murphy-Mesh" />
+    <write-data name="Nek_coord" mesh="Nek-Mesh" />
+    <write-data name="Nek_vel" mesh="Nek-Mesh" />
+    <write-data name="Position" mesh="Global-Info" />
+    <write-data name="Orientation" mesh="Global-Info" />
+  </participant>
+  
+  <participant name="Murphy">
+    <provide-mesh name="Murphy-Mesh" />
+    <receive-mesh name="Nek-Mesh" from="Nek" api-access="true" />
+    <receive-mesh name="Global-Info" from="Nek" api-access="true" />
+    <write-data name="Murphy_u" mesh="Murphy-Mesh" />
+    <write-data name="Murphy_w" mesh="Murphy-Mesh" />
+    <read-data name="Nek_u" mesh="Murphy-Mesh" />
+    <read-data name="Nek_cum" mesh="Murphy-Mesh" />
+    <read-data name="Nek_coord" mesh="Nek-Mesh" />
+    <read-data name="Nek_vel" mesh="Nek-Mesh" />
+    <read-data name="Position" mesh="Global-Info" />
+    <read-data name="Orientation" mesh="Global-Info" />
+  </participant>
+
+  <m2n:sockets acceptor="Murphy" connector="Nek" exchange-directory="/home/ucl/tfl/poletr/Coupling/coupling_dir/run3" />
+
+  <coupling-scheme:serial-explicit>
+    <participants first="Murphy" second="Nek" />
+    <max-time-windows value="100000" />
+    <time-window-size value="-1" method="first-participant" />
+    <exchange data="Murphy_u" mesh="Murphy-Mesh" from="Murphy" to="Nek"/>
+    <exchange data="Murphy_w" mesh="Murphy-Mesh" from="Murphy" to="Nek"/>
+    <exchange data="Nek_u" mesh="Murphy-Mesh" from="Nek" to="Murphy" />
+    <exchange data="Nek_cum" mesh="Murphy-Mesh" from="Nek" to="Murphy" />
+    <exchange data="Nek_coord" mesh="Nek-Mesh" from="Nek" to="Murphy" />
+    <exchange data="Nek_vel" mesh="Nek-Mesh" from="Nek" to="Murphy" />
+    <exchange data="Position" mesh="Global-Info" from="Nek" to="Murphy" />
+    <exchange data="Orientation" mesh="Global-Info" from="Nek" to="Murphy" />
+  </coupling-scheme:serial-explicit>
+</precice-configuration>
