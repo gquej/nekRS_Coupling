@@ -1175,13 +1175,7 @@ void couplingWrite(double dt_MURPHY) {
   dfloat* coeffAB = mesh->coeffAB;
   int nAB = mesh->nAB;
   for (int i = 0; i < unique_count; i++) {
-    int idM = -1;
-    for (int j = 0; j < mesh->Nelements * mesh->Np; j++) {
-      if (nrs->coupling_vmap[j] == i) {
-        idM = j;
-        break;
-      }
-    }
+    int idM = nrs->inverse_coupling_vmap[i];
     if (idM != -1) {
       (*direct_data2)[3 * i + 0] = mesh->x[idM]; //+ dt_MURPHY * Ux[idM];
       (*direct_data2)[3 * i + 1] = mesh->y[idM]; //+ dt_MURPHY * Uy[idM];
