@@ -1,0 +1,366 @@
+#include "udf.hpp"
+#include "postProcessing.hpp"
+static bool restart = false;
+static dfloat ux = 0.0;
+static dfloat uy = 0.0;
+static dfloat uz = 0.0;
+static dfloat wx = 0.0;
+static dfloat wy = 0.0;
+static dfloat wz = 0.0;
+static dfloat xcenter = 0.0;
+static dfloat ycenter = 0.0;
+static dfloat zcenter = 0.0;
+static dfloat phi0 = 0.0;
+static dfloat theta0 = 0.0;
+static dfloat psi0 = 0.0;
+
+static dfloat a = 1.0;
+static dfloat b = 3.0;
+static dfloat c = 0.3;
+
+static dfloat L = 1.0;
+static dfloat uref = 0.2; 
+
+static int DynamicSolve = 0;
+static int FSI_iter_start = 10000;
+
+void UDF_Setup0(MPI_Comm comm, setupAide &options)
+{
+  platform->par->extract("casedata", "restart",restart);
+  platform->par->extract("casedata", "ux", ux);
+  platform->par->extract("casedata", "uy", uy);
+  platform->par->extract("casedata", "uz", uz);
+  platform->par->extract("casedata", "wx", wx);
+  platform->par->extract("casedata", "wy", wy);
+  platform->par->extract("casedata", "wz", wz);
+  platform->par->extract("casedata", "xcenter", xcenter);
+  platform->par->extract("casedata", "ycenter", ycenter);
+  platform->par->extract("casedata", "zcenter", zcenter);
+  platform->par->extract("casedata", "phi0", phi0);
+  platform->par->extract("casedata", "theta0", theta0);
+  platform->par->extract("casedata", "psi0", psi0);
+  
+  platform->par->extract("casedata", "L", L);
+  platform->par->extract("casedata", "uref", uref);
+  platform->par->extract("casedata", "DynamicSolve", DynamicSolve);
+  platform->par->extract("casedata", "FSI_iter_start", FSI_iter_start);
+    
+}
+
+#ifdef __okl__
+
+void velocityDirichletConditions(bcData *bc)
+{
+  // bc->u = 1.0;
+  // bc->v = 0;
+  // bc->w = 0;
+}
+
+void meshVelocityDirichletConditions(bcData *bc) 
+{
+  
+}
+
+@kernel void userMeshVelocity(const dlong Nelements,
+                              const dlong offset,
+                              const dfloat time,
+                              @ restrict const dfloat *u_mesh,
+                              @ restrict const dfloat *w_mesh,
+                              @ restrict const dfloat *center,
+                              @ restrict const dfloat *x,
+                              @ restrict const dfloat *y,
+                              @ restrict const dfloat *z, 
+                              @ restrict dfloat *W)
+{ 
+  const dfloat pi = atan(1.0)*4.0;
+  dfloat xcenter_t = center[0]; //+ time * u_mesh[0]; // carefull about this
+  dfloat ycenter_t = center[1]; //+ time * u_mesh[1]; 
+  dfloat zcenter_t = center[2]; //+ time * u_mesh[2];
+  dfloat ymin = 10000;
+  dfloat ymax = -10000;
+  for (dlong e = 0; e < Nelements; ++e; @outer(0)) {
+    for (int n = 0; n < p_Np; ++n; @inner(0)) {
+      const int id = e*p_Np + n;
+      W[id + 0 * offset] = (z[id]-zcenter_t) * w_mesh[1] - (y[id]-ycenter_t) * w_mesh[2] + u_mesh[0];
+      W[id + 1 * offset] = (x[id]-xcenter_t) * w_mesh[2] - (z[id]-zcenter_t) * w_mesh[0] + u_mesh[1];
+      W[id + 2 * offset] = (y[id]-ycenter_t) * w_mesh[0] - (x[id]-xcenter_t) * w_mesh[1] + u_mesh[2];
+      if (y[id] < ymin) ymin = y[id];
+      if (y[id] > ymax) ymax = y[id];
+    }
+  }
+  //printf("ymin = %f, ymax = %f \n", ymin, ymax);
+  //printf("pos_y = %f vs ymean = %f \n", center[1], (ymin + ymax) / 2.0);
+  //printf("U = %f, %f, %f \n", u_mesh[0], u_mesh[1], u_mesh[2]);
+  //printf("W = %f, %f, %f \n", w_mesh[0], w_mesh[1], w_mesh[2]);
+}
+
+#endif
+
+void UDF_Setup(nrs_t *nrs)
+{
+  dfloat pi = atan(1.0)*4.0;
+  nrs->MASS = 1.0 * 4./3. * pi * L/2. * L/2. * a * L/2.;
+  dfloat R = L/2.0;
+  dfloat l = 1.0; // in z
+  printf("Set up \n");
+  nrs->L = L;
+  nrs->position[0] = xcenter;
+  nrs->position[1] = ycenter;
+  nrs->position[2] = zcenter;
+  nrs->position0[0] = xcenter;
+  nrs->position0[1] = ycenter;
+  nrs->position0[2] = zcenter;
+  nrs->position_new[0] = xcenter;
+  nrs->position_new[1] = ycenter;
+  nrs->position_new[2] = zcenter;
+  nrs->orientation[0] = phi0;
+  nrs->orientation[1] = theta0;
+  nrs->orientation[2] = psi0;
+  nrs->orientation_new[0] = phi0;
+  nrs->orientation_new[1] = theta0;
+  nrs->orientation_new[2] = psi0;
+
+  nrs->velocity[0] = ux;
+  nrs->velocity[1] = uy;
+  nrs->velocity[2] = uz;
+  nrs->omega[0] = wx;
+  nrs->omega[1] = wy;
+  nrs->omega[2] = wz;
+  printf("pos = %f, %f, %f \n", nrs->position[0], nrs->position[1], nrs->position[2]);
+  printf("vel = %f, %f, %f \n", nrs->velocity[0], nrs->velocity[1], nrs->velocity[2]);
+  printf("omega = %f, %f, %f \n", nrs->omega[0], nrs->omega[1], nrs->omega[2]);
+
+  nrs->o_orientation = platform->device.malloc(3*sizeof(dfloat), nrs->orientation);
+  nrs->o_position = platform->device.malloc(3*sizeof(dfloat), nrs->position);
+  nrs->o_velocity = platform->device.malloc(3*sizeof(dfloat), nrs->velocity);
+  nrs->o_omega = platform->device.malloc(3*sizeof(dfloat), nrs->omega);
+
+  nrs->INERTIA[0] = 0.2* nrs->MASS*2*R*R; //+ 1.0/12.0 * nrs->MASS * l * l; // cylinder
+  nrs->INERTIA[1] = 0.2* nrs->MASS*R*R*(1+a*a); //+ 1.0/12.0 * nrs->MASS * l * l;
+  nrs->INERTIA[2] = 0.2* nrs->MASS*R*R*(1+a*a); //+ 1.0/12.0 * nrs->MASS * l * l;
+
+  auto mesh = nrs->meshV;
+  
+  for (int n = 0; n < mesh->Nlocal; n++) {
+      const auto x = mesh->x[n];
+      const auto y = mesh->y[n];
+      const auto z = mesh->z[n];
+
+      auto y_rel = y - ycenter;
+      auto x_rel = x - xcenter;
+      nrs->U[n + 0 * nrs->fieldOffset] = uref;
+      nrs->U[n + 1 * nrs->fieldOffset] = 0.;
+      nrs->U[n + 2 * nrs->fieldOffset] = 0.; 
+    }
+
+  printf("Done setup \n");
+}
+
+int domainMask(dfloat x[3], nrs_t *nrs)  // Case dependent (body shape at t=0)
+{
+  dfloat x0 = nrs->position0[0];
+  dfloat y0 = nrs->position0[1];
+  dfloat z0 = nrs->position0[2];
+  dfloat dist = sqrt((x[0]-x0)*(x[0]-x0)/(a*a) + (x[1]-y0)*(x[1]-y0)/(b*b) + (x[2]-z0)*(x[2]-z0)/(c*c));
+  if (dist <= nrs->L/2.0) {
+    return 1; // inside
+  }
+  else {
+    return 0; // outside
+  }
+}
+
+void fillCouplingMask(nrs_t *nrs) // Not case dependent (change of basis)
+{
+  mesh_t *mesh = nrs->meshV;
+  dfloat * pos = nrs->position;
+  dfloat * pos0 = nrs->position0;
+  dfloat * orientation = nrs->orientation;
+  std::vector<std::vector<dfloat>> Q(3, std::vector<dfloat>(3));
+  dfloat phi = orientation[0];
+  dfloat theta = orientation[1];
+  dfloat psi = orientation[2];
+  
+  Q[0][0] = cos(theta)*cos(psi);
+  Q[0][1] = cos(theta)*sin(psi);
+  Q[0][2] = -sin(theta);
+  Q[1][0] = sin(phi)*sin(theta)*cos(psi) - cos(phi)*sin(psi);
+  Q[1][1] = sin(phi)*sin(theta)*sin(psi) + cos(phi)*cos(psi);
+  Q[1][2] = sin(phi)*cos(theta);
+  Q[2][0] = cos(phi)*sin(theta)*cos(psi) + sin(phi)*sin(psi);
+  Q[2][1] = cos(phi)*sin(theta)*sin(psi) - sin(phi)*cos(psi);
+  Q[2][2] = cos(phi)*cos(theta);
+
+  const std::vector<dfloat> *vertices = nrs->coupling->direct_vertices();
+  const int np = nrs->coupling->direct_mesh_size();
+  std::vector<int>& couplingMask = nrs->couplingMask;
+  dfloat xp, yp, zp;
+  for (int i = 0; i < np; i++){
+    xp = (*vertices)[3*i + 0] - pos[0];
+    yp = (*vertices)[3*i + 1] - pos[1];
+    zp = (*vertices)[3*i + 2] - pos[2];
+    dfloat xVPM[3] = {xp, yp, zp};
+    dfloat xrel[3] = {0.0, 0.0, 0.0};
+    for (int j = 0; j < 3; j++) {
+      for (int k = 0; k < 3; k++) {
+        xrel[j] += Q[j][k]*xVPM[k];
+      }
+      xrel[j] += pos0[j];
+    }
+    couplingMask[i] = domainMask(xrel, nrs);
+  }
+}
+
+void UDF_ExecuteStep(nrs_t *nrs, dfloat time, int tstep)
+{
+  mesh_t * mesh = nrs->meshV;
+  
+  std::vector<int> bidWall = {1};  // boundary id of the wall
+  occa::memory o_bidWall = platform->device.malloc(bidWall.size()*sizeof(int), bidWall.data());
+  float force[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  dfloat * Sij = (dfloat *)calloc(2*nrs->NVfields * nrs->fieldOffset, sizeof(dfloat));
+  auto o_Sij = platform->device.malloc(2*nrs->NVfields * nrs->fieldOffset*sizeof(dfloat), Sij);
+  //printf("pos = %f, %f, %f \n", nrs->position[0], nrs->position[1], nrs->position[2]);
+  auto o_pos = platform->device.malloc(3*sizeof(dfloat), nrs->position_new);
+  nrs->o_position.copyFrom(nrs->position);
+  postProcessing::strainRate(nrs, false, o_Sij);
+  postProcessing::totalDragVector(nrs, bidWall.size(), o_bidWall, o_Sij, force, o_pos);
+  dfloat pi = atan(1.0)*4.0;
+
+  if (tstep == 0){
+    for (int i = 0; i<6; i++) {
+      nrs->oldforce[i] = force[i];
+    }
+  }
+  dfloat * orientation = nrs->orientation;
+  dfloat * orientation_new = nrs->orientation_new;
+  dfloat * position = nrs->position;
+  dfloat * position_new = nrs->position_new;
+  for (int i = 0; i < 3; i++) {
+    orientation[i] = orientation_new[i];  // Save at tn before updating to tn+1 (next time step)
+    position[i] = position_new[i];
+  }
+
+  if (DynamicSolve == 0){ // IMPOSE POSITION/ORIENTATION AT TN+1 (KINEMATIC) HERE
+    position_new[0] = nrs->position[0];  // Update to tn+1 for correct BC at time + dt
+    orientation_new[0] = orientation[0];
+    position_new[1] = position[1];
+    orientation_new[1] = theta0 + pi/36.0*sin((time+nrs->dt[0])*7.2/pi*uref/nrs->L);
+    position_new[2] = position[2];
+    orientation_new[2] = orientation[2];
+  }
+  //printf("Position: %f, %f, %f\n", position_new[0], position_new[1], position_new[2]);
+  //printf("Orientation: %f, %f, %f\n", orientation_new[0], orientation_new[1], orientation_new[2]);
+  //printf("Old position: %f, %f, %f\n", position[0], position[1], position[2]);
+  //printf("Old orientation: %f, %f, %f\n", orientation[0], orientation[1], orientation[2]);
+  std::vector<std::vector<dfloat>> Q(3, std::vector<dfloat>(3));
+  dfloat phi = orientation_new[0];
+  dfloat theta = orientation_new[1];
+  dfloat psi = orientation_new[2];
+  
+  Q[0][0] = cos(theta)*cos(psi);
+  Q[0][1] = cos(theta)*sin(psi);
+  Q[0][2] = -sin(theta);
+  Q[1][0] = sin(phi)*sin(theta)*cos(psi) - cos(phi)*sin(psi);
+  Q[1][1] = sin(phi)*sin(theta)*sin(psi) + cos(phi)*cos(psi);
+  Q[1][2] = sin(phi)*cos(theta);
+  Q[2][0] = cos(phi)*sin(theta)*cos(psi) + sin(phi)*sin(psi);
+  Q[2][1] = cos(phi)*sin(theta)*sin(psi) - sin(phi)*cos(psi);
+  Q[2][2] = cos(phi)*cos(theta);
+
+
+  // IMPOSE HERE ANGULAR VELOCITY IN BODY FRAME
+  dfloat w1 = 0.0;  // 2*uref*0.5 * cos(0.5*(time+nrs->dt[0])*uref/nrs->L); // Roll
+  dfloat w2 = 2.0*0.1*uref/nrs->L*cos((time+nrs->dt[0])*7.2/pi*uref/nrs->L); // Pitch
+  dfloat w3 = 0.0; // Yaw
+  dfloat wbody[3] = {w1, w2, w3};  // p, q, r in body frame
+  dfloat wabs[3] = {0.0, 0.0, 0.0};
+  for (int j = 0; j < 3; j++) {
+    for (int k = 0; k < 3; k++) {
+      wabs[j] += Q[k][j]*wbody[k];  // wx = QT * wbody
+    }
+  }
+
+  // Impose kinematic of mesh here if needed
+  ux = nrs->velocity[0];  // At tn (current step)
+  uy = nrs->velocity[1];
+  uz = nrs->velocity[2];
+  wx = nrs->omega[0];
+  wy = nrs->omega[1];
+  wz = nrs->omega[2];
+  xcenter = nrs->position[0];
+  ycenter = nrs->position[1];
+  zcenter = nrs->position[2];
+  //printf("vel = %f, %f, %f \n", ux, uy, uz);
+  //printf("omega = %f, %f, %f \n", wx, wy, wz);
+  //printf("pos = %f, %f, %f \n", nrs->position[0], nrs->position[1], nrs->position[2]);
+    
+  dfloat u_host[3] = {ux, uy, uz};
+  dfloat w_host[3] = {wx, wy, wz};
+  dfloat center_host[3] = {xcenter, ycenter, zcenter};
+  occa::memory o_u_mesh = platform->device.malloc(3 * sizeof(dfloat), u_host);
+  occa::memory o_w_mesh = platform->device.malloc(3 * sizeof(dfloat), w_host);
+  occa::memory o_center = platform->device.malloc(3 * sizeof(dfloat), center_host);
+  //printf("wz = %f\n", wz);
+  if (time >= 0) {
+    if (mesh->o_x == nullptr) printf("No x\n");
+    if (mesh->o_U == nullptr) printf("No u\n");
+    userMeshVelocity(mesh->Nelements,
+                    nrs->fieldOffset,
+                    time,
+                    o_u_mesh,
+                    o_w_mesh,
+                    o_center,
+                    mesh->o_x,
+                    mesh->o_y,
+                    mesh->o_z,
+                    mesh->o_U);
+  }
+  mesh->o_U.copyTo(mesh->U);
+
+  if (time > 0) {
+    fillCouplingMask(nrs);
+  }
+
+  if (DynamicSolve == 0) { // IMPOSE VELOCITY/ANGULAR VELOCITY AT TN+1 (KINEMATIC) HERE
+    nrs->omega[0] = wabs[0];  // At tn+1 for correct BC
+    nrs->omega[1] = wabs[1];  // Imposed in inertial frame
+    nrs->omega[2] = wabs[2];
+    nrs->velocity[0] = ux; //0.5*uref * cos(0.5*(time+nrs->dt[0])*uref/nrs->L);
+    nrs->velocity[1] = uy;
+    nrs->velocity[2] = uz;
+  }
+
+  if ((tstep > FSI_iter_start) && (DynamicSolve == 1)) {  // Wait for established profile
+    force[1] -= nrs->MASS * 9.81; // Add gravity along y
+    postProcessing::integrateDynamics(nrs, force); // Remove this and impose vel/omega and x/angles if kinematic only
+  }
+
+  nrs->curlKernel(mesh->Nelements,
+                    0,
+                    mesh->o_vgeo,
+                    mesh->o_D,
+                    nrs->fieldOffset,
+                    nrs->o_U,
+                    nrs->cds->o_S); // ecrit omega_x, omega_y, omega_z
+
+
+  if (tstep % 1 == 0){
+    FILE *fp;
+    const std::string filename = "force_" + std::to_string(tstep) + ".dat";
+    const std::string filename2 = "pos_" + std::to_string(tstep) + ".dat";
+    fp = fopen(filename.c_str(), "w");
+    fprintf(fp, "%d %.16e %.16e %.16e %.16e %.16e %.16e %.16e %.16e\n", tstep, time, force[0], force[1], force[2], force[3], force[4], force[5], mesh->x[0]);
+    fclose(fp);
+    //fp = fopen(filename2.c_str(), "w");
+    //fprintf(fp, "%d %.16e %.16e %.16e %.16e %.16e\n", tstep, time, nrs->position[0], nrs->position[1], nrs->position[2], nrs->orientation[2]);
+    //fclose(fp);
+    //double *visc = (double *)nek::scPtr(1);
+    //nrs->o_mue.copyTo(visc, nrs->meshV->Nlocal);
+    nek::ocopyToNek(time, tstep);
+    nek::userchk();
+  }
+
+  o_Sij.free();
+  free(Sij);
+}
