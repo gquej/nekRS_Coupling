@@ -1,0 +1,113 @@
+c-----------------------------------------------------------------------
+      subroutine userchk
+      include 'SIZE'
+      include 'TOTAL'
+
+      return
+      end
+c-----------------------------------------------------------------------
+      subroutine useric (ix,iy,iz,ieg)
+      include 'SIZE'
+      include 'TOTAL'
+      include 'NEKUSE'
+
+      return
+      end
+c-----------------------------------------------------------------------
+      subroutine usrdat   ! This routine to modify element vertices
+      include 'SIZE'      ! _before_ mesh is generated, which 
+      include 'TOTAL'     ! guarantees GLL mapping of mesh.
+
+      return
+      end
+c-----------------------------------------------------------------------
+      subroutine usrdat2()  ! This routine to modify mesh coordinates
+
+c      implicit none
+
+      include 'SIZE'
+      include 'TOTAL'
+      real xt,yt,zt
+      real a,b 
+      real temp
+      real temp1,temp2,temp3 
+      real c,psi,strx,stry,strz 
+      real x1,y1
+      integer f,e
+
+      real relative_size, vpm_size
+      relative_size = 0.5 !sphere diameter versus vpm domain width
+      vpm_size = 4.
+
+
+
+      ntot = nx1*ny1*nz1*nelt
+
+      strx = 1.0 ! Ellipse x-axis versus y and z axes
+      stry = 3.0
+      strz = 0.3
+
+      PI  = 4.*ATAN(1.0) 
+      do i=1,ntot
+      xt = xm1(i,1,1,1)
+      yt = ym1(i,1,1,1)
+      zt = zm1(i,1,1,1)
+      xm1(i,1,1,1) = xt*relative_size*strx + 2.5
+      ym1(i,1,1,1) = yt*relative_size*stry + 5.0
+      zm1(i,1,1,1) = zt*relative_size*strz + 2.5
+
+      xt = xm1(i,1,1,1)
+      yt = ym1(i,1,1,1)  ! Inclined !
+      zt = zm1(i,1,1,1)
+      psi = PI/12.0
+      xm1(i,1,1,1) = (xt-2.5)*cos(psi) + (zt-2.5)*sin(psi) + 2.5
+      zm1(i,1,1,1) = -(xt-2.5)*sin(psi) + (zt-2.5)*cos(psi) + 2.5
+
+      enddo
+      param(59) = 1. ! Force nek5 to recognize element deformation.
+      do e=1,nelt
+      do f=1,2*ndim
+      if (cbc(f,e,1) .eq. 'W  ') boundaryID(f,e) = 1
+      enddo
+      enddo
+
+      do e=1,nelt
+      do f=1,2*ndim
+      if (cbc(f,e,1) .eq. 'v  ') boundaryID(f,e) = 2
+      enddo
+      enddo
+
+      do e=1,nelt
+      do f=1,2*ndim
+      if (cbc(f,e,1) .eq. 'P  ') boundaryID(f,e) = 0
+      enddo
+      enddo
+
+      ! do e = 1, nelt 
+      ! do f = 1, 2*ndim 
+      ! print *, e,f,cbc(f,e,1),boundaryID(f,e)
+
+      ! enddo 
+      ! enddo
+
+
+
+
+
+      return
+      end
+c-----------------------------------------------------------------------
+      subroutine usrdat3
+      include 'SIZE'
+      include 'TOTAL'
+
+      return
+      end
+c-----------------------------------------------------------------------
+      subroutine usrdat0
+      include 'SIZE'
+      include 'TOTAL'
+
+      return
+      end
+c-----------------------------------------------------------------------
